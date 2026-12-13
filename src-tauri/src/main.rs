@@ -106,3 +106,5 @@ mod tests {
     #[test] fn invalid_urls() { for url in ["file:///test", "javascript:alert(1)", "https://user:pass@example.com", "invalid"] { assert!(validate(url,393,852,"Mobile").is_err()); } }
     #[test] fn invalid_dimensions() { assert!(validate("https://example.com",0,852,"Mobile").is_err()); assert!(validate("https://example.com",393,3000,"Mobile").is_err()); assert!(validate("https://example.com",393,852,"Other").is_err()); }
 }
+
+mod terminal_pty;
