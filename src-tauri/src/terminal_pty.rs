@@ -82,11 +82,20 @@ impl TerminalSession {
     }
 }
 
+impl TerminalSession {
+    /// Close this owned shell and release PTY handles. The caller must drain output
+    /// concurrently. A successful result confirms direct shell exit only.
+    pub(crate) fn close(mut self, timeout: Duration) -> Result<portable_pty::ExitStatus, String> {
+        self.terminate(timeout)
+    }
+}
+
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         if !matches!(self.try_wait(), Ok(Some(_))) {
-            // Best effort only; deterministic tree cleanup is not claimed here.
-            let _ = self.child.kill();
+            // Reap the owned shell after requesting termination. This is best effort;
+            // descendant containment and app-wide shutdown are separate concerns.
+            let _ = self.terminate(Duration::from_secs(2));
         }
     }
 }
@@ -270,4 +279,50 @@ mod tests {
         assert!(drain.is_finished(), "PTY reader did not finish after termination");
         drain.join().expect("reader thread");
     }
+
+    fn spawn_cleanup_fixture() -> (TerminalSession, std::thread::JoinHandle<()>) {
+        #[cfg(windows)]
+        let command = {
+            let mut cmd = CommandBuilder::new("powershell.exe");
+            cmd.args(["-NoLogo", "-NoProfile"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let command = CommandBuilder::new("/bin/sh");
+        let (session, mut reader) = TerminalSession::spawn(command, 24, 80).expect("fixture spawn");
+        let drain = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        (session, drain)
+    }
+
+    fn join_cleanup_reader(drain: std::thread::JoinHandle<()>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drain.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(drain.is_finished(), "PTY reader did not finish after close");
+        drain.join().expect("reader thread");
+    }
+
+    #[test]
+    fn repeated_session_close_reaps_shell() {
+        for _ in 0..3 {
+            let (mut session, drain) = spawn_cleanup_fixture();
+            assert!(session.try_wait().expect("running status").is_none());
+            let status = session.close(Duration::from_secs(10)).expect("close and reap shell");
+            assert!(!status.success(), "expected terminated shell: {status:?}");
+            join_cleanup_reader(drain);
+        }
+    }
+
+    #[test]
+    fn dropped_session_releases_reader() {
+        let (mut session, drain) = spawn_cleanup_fixture();
+        assert!(session.try_wait().expect("running status").is_none());
+        drop(session);
+        join_cleanup_reader(drain);
+    }
+
 }
