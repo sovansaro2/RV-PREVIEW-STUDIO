@@ -1,0 +1,10 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {loadRecent,saveRecent,touchRecent,togglePin,removeRecent,normalizeRecent,LIMIT} from '../src/recent.mjs';
+test('newest first and Windows duplicates',()=>{let a=touchRecent([],'C:\\Work\\App',1);a=touchRecent(a,'C:/work/app/',2);a=touchRecent(a,'C:\\Other',3);assert.equal(a.length,2);assert.equal(a[0].path,'C:\\Other');});
+test('case-sensitive POSIX paths and Khmer',()=>{let a=touchRecent([],'/Users/me/ធម៌',1);a=touchRecent(a,'/Users/Me/ធម៌',2);assert.equal(a.length,2);});
+test('pin ordering and reopen preserves pin',()=>{let a=touchRecent([],'/a',1);a=touchRecent(a,'/b',2);a=togglePin(a,'/a');assert.equal(a[0].path,'/a');a=touchRecent(a,'/a',3);assert(a[0].pinned);a=togglePin(a,'/a');assert(!a[0].pinned);});
+test('limit retains pinned items',()=>{let a=togglePin(touchRecent([],'/p',0),'/p');for(let i=1;i<30;i++)a=touchRecent(a,`/p${i}`,i);assert.equal(a.length,LIMIT);assert.equal(a[0].path,'/p');assert.equal(a[1].path,'/p29');});
+test('remove only chosen path',()=>{let a=touchRecent(touchRecent([],'/a',1),'/b',2);assert.deepEqual(removeRecent(a,'/a').map(x=>x.path),['/b']);});
+test('storage roundtrip and clear',()=>{let raw;const s={getItem:()=>raw,setItem:(_,v)=>raw=v};const a=touchRecent([],'/ធម៌',1);assert(saveRecent(s,a));assert.deepEqual(loadRecent(s),a);assert(saveRecent(s,[]));assert.deepEqual(loadRecent(s),[]);});
+test('malformed and unavailable storage safe',()=>{assert.deepEqual(loadRecent({getItem(){throw Error()}}),[]);assert.deepEqual(loadRecent({getItem:()=>'{bad'}),[]);assert.equal(saveRecent({setItem(){throw Error()}},[]),false);assert.deepEqual(normalizeRecent([null,{path:4,used:1},{path:'/a',used:'1'}]),[]);});

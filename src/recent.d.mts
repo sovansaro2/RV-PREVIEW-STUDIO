@@ -1,0 +1,10 @@
+export type RecentProject={path:string;pinned:boolean;used:number};
+export const RECENT_KEY:string;
+export const LIMIT:number;
+export function pathKey(path:string):string;
+export function normalizeRecent(value:unknown):RecentProject[];
+export function loadRecent(storage:Storage):RecentProject[];
+export function saveRecent(storage:Storage,items:RecentProject[]):boolean;
+export function touchRecent(items:RecentProject[],path:string,now?:number):RecentProject[];
+export function togglePin(items:RecentProject[],path:string):RecentProject[];
+export function removeRecent(items:RecentProject[],path:string):RecentProject[];
