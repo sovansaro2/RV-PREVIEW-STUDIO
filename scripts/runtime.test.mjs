@@ -1,3 +1,4 @@
+import { visualCheck } from './visual-check.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -36,7 +37,11 @@ async function connect(target) {
     const n=++id;
     return new Promise((ok,no)=>{ const finish=()=>{clearTimeout(timer);ws.removeEventListener('message',receive)}; const receive=e=>{const m=JSON.parse(e.data);if(m.id!==n)return;finish();if(m.error||m.result?.exceptionDetails)no(Error(JSON.stringify(m.error||m.result.exceptionDetails)));else ok(m.result.result.value);}; const timer=setTimeout(()=>{finish();no(Error('CDP evaluate timeout'))},4000);ws.addEventListener('message',receive);ws.send(JSON.stringify({id:n,method:'Runtime.evaluate',params:{expression,returnByValue:true,awaitPromise:true}})); });
   }
-  return { evaluate, close(){ws.close();sockets.delete(ws)} };
+  async function command(method,params={}) {
+    const n=++id;
+    return new Promise((ok,no)=>{const finish=()=>{clearTimeout(timer);ws.removeEventListener('message',receive)};const receive=e=>{const m=JSON.parse(e.data);if(m.id!==n)return;finish();if(m.error)no(Error(JSON.stringify(m.error)));else ok(m.result);};const timer=setTimeout(()=>{finish();no(Error('CDP command timeout: '+method))},10000);ws.addEventListener('message',receive);ws.send(JSON.stringify({id:n,method,params}));});
+  }
+  return { evaluate, command, close(){ws.close();sockets.delete(ws)} };
 }
 function nativeWindows(pid) {
   const r=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',resolve('scripts/window-probe.ps1'),String(pid)],{encoding:'utf8',timeout:12000,windowsHide:true});
@@ -61,6 +66,7 @@ try {
   const main=await connect(mainTarget);
   await until('Main UI',()=>main.evaluate(`!!document.querySelector('input[aria-label="Project URL"]')`));
   console.log('PASS: Automatic launch and main UI');
+  await visualCheck(main);
   // Real React UI with controlled history fixture; native folder dialog is not exercised.
   const historyKey='rv-preview-studio.recent.v1';
   const pathA='C:\\RV-Test\\Project Alpha', pathB='C:\\RV-Test\\Project Beta';
