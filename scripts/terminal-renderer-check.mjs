@@ -28,6 +28,41 @@ export async function terminalRendererCheck(main) {
   await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');const e=new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true});Object.defineProperty(e,'keyCode',{get:()=>13});Object.defineProperty(e,'which',{get:()=>13});t.dispatchEvent(e);return true})()`);
   await wait('Renderer command output',`document.querySelector('.rv-terminal-host .xterm-rows')?.textContent.includes('RV_UI_ROUNDTRIP_OK')`);
   console.log('PASS: xterm paste and Enter reach native shell; actual command output rendered');
+
+  // Send keys through the same xterm textarea handler used by the roundtrip above.
+  async function key(key, code, keyCode, ctrlKey=false) {
+    await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');if(!t)throw Error('xterm input missing');t.focus();const e=new KeyboardEvent('keydown',${JSON.stringify({key,code,bubbles:true,cancelable:true,ctrlKey})});Object.defineProperty(e,'keyCode',{get:()=>${keyCode}});Object.defineProperty(e,'which',{get:()=>${keyCode}});t.dispatchEvent(e);return true})()`);
+  }
+  async function paste(text) {
+    await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');t.focus();const d=new DataTransfer();d.setData('text/plain',${JSON.stringify(text)});t.dispatchEvent(new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true}));return true})()`);
+  }
+  const rows = () => main.evaluate(`Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim())`);
+  const lineSeen = marker => `Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim()).includes(${JSON.stringify(marker)})`;
+  const enter=()=>key('Enter','Enter',13);
+  await paste("[Console]::WriteLine(('RV_KEY_' + 'EDIT_OK'))x");
+  await key('Backspace','Backspace',8);
+  await enter();
+  await wait('Backspace edited command output',lineSeen('RV_KEY_EDIT_OK'));
+  console.log('PASS: Backspace edits native shell command');
+  await paste("[Console]::WriteLine(('RV_HIST_' + 'A_OK'))"); await enter();
+  await wait('History A output',lineSeen('RV_HIST_A_OK'));
+  await paste("[Console]::WriteLine(('RV_HIST_' + 'B_OK'))"); await enter();
+  await wait('History B output',lineSeen('RV_HIST_B_OK'));
+  // Last command B, previous A, then forward B. Verify actual repeated output.
+  const prior=(await rows()).filter(x=>x==='RV_HIST_B_OK').length;
+  await key('ArrowUp','ArrowUp',38); await key('ArrowUp','ArrowUp',38); await key('ArrowDown','ArrowDown',40); await enter();
+  await wait('History replay output',`Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim()).filter(x=>x==='RV_HIST_B_OK').length>${prior}`);
+  console.log('PASS: Command history Up/Down and replay');
+  // A long-running foreground pipeline must be interrupted before its end marker.
+  await paste("[Console]::WriteLine(('RV_INT_' + 'START')); Start-Sleep -Seconds 60; [Console]::WriteLine(('RV_INT_' + 'END'))"); await enter();
+  await wait('Interrupt fixture started',lineSeen('RV_INT_START'));
+  await key('c','KeyC',67,true);
+  await sleep(500);
+  await paste("[Console]::WriteLine(('RV_INT_' + 'RECOVERED'))"); await enter();
+  await wait('Ctrl+C returns control to shell',lineSeen('RV_INT_RECOVERED'),12000);
+  assert.equal((await rows()).includes('RV_INT_END'),false,'Interrupted command completed unexpectedly');
+  console.log('PASS: Ctrl+C interrupts foreground command and shell remains usable');
+
   await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');const d=new DataTransfer();d.setData('text/plain','blocked\\r\\ncommand');const e=new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true});t.dispatchEvent(e);return e.defaultPrevented})()`).then(v=>assert.equal(v,true));
   await wait('Multiline paste rejected',`document.querySelector('.rv-terminal-status [role=status]')?.textContent.includes('Paste blocked')`);
   console.log('PASS: Multiline paste blocked');
