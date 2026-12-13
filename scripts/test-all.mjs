@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 const win = process.platform === 'win32';
 const steps = [
+ ['Device viewport',process.execPath,['--test','scripts/devices.test.mjs']],
  ['Refresh messages',process.execPath,['--test','scripts/refresh.test.mjs']],
  ['Connection messages',process.execPath,['--test','scripts/connection.test.mjs']],
  ['URL normalization',process.execPath,['--test','scripts/url.test.mjs']],
