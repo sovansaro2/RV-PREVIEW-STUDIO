@@ -1,3 +1,4 @@
+import { terminalIpcCheck } from './terminal-ipc-check.mjs';
 import { terminalRendererCheck } from './terminal-renderer-check.mjs';
 import { visualCheck } from './visual-check.mjs';
 import assert from 'node:assert/strict';
@@ -245,6 +246,7 @@ try {
     console.log('Remote IPC '+name+': '+result.kind+(result.reason?' ('+result.reason+')':''));
   }
   try {
+    await terminalIpcCheck(main, restricted);
     assert.equal(await command('dev_server_status'),false);
     // Valid fixture arguments; no active server to mask an unauthorized start.
     serverMain=main;
