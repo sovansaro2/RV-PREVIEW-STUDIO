@@ -288,6 +288,18 @@ try {
       }
     }
     console.log('PASS: Three repeated native Mobile screenshots with pixel validation');
+    const pathCapture=path=>main.evaluate(`window.__TAURI_INTERNALS__.invoke('capture_preview_png',${JSON.stringify({device:'Mobile',path})})`);
+    const unicodePath=join(captureDir,'រូបភាព.PNG');
+    await pathCapture(unicodePath);
+    dialog('pixel',unicodePath);
+    for(const badPath of ['relative.png',join(captureDir,'invalid.jpg'),captureDir+'\\folder\\..\\invalid.png',join(captureDir,'stream.txt:bad.png')]) {
+      await assert.rejects(()=>pathCapture(badPath),/absolute PNG filename|parent-directory segments|Alternate data stream/);
+    }
+    assert(!existsSync(join(captureDir,'invalid.jpg')));
+    assert(!existsSync(join(captureDir,'invalid.png')));
+    assert(!existsSync(join(captureDir,'stream.txt')));
+    console.log('PASS: Unicode PNG path and invalid screenshot path rejection');
+
 
     await click('Screenshot');dialog('cancel');
     await until('Cancel restores button',()=>main.evaluate(`[...document.querySelectorAll('button')].some(b=>b.textContent==='Screenshot'&&!b.disabled)`));

@@ -20,6 +20,28 @@ where F:FnMut()->Result<image::RgbaImage,String>, W:FnMut() {
     }
     unreachable!("bounded capture loop always returns")
 }
+// Output paths are explicitly selected by the user; no fixed output sandbox.
+fn validate_png_path(dest: &Path) -> Result<(), String> {
+    if !dest.is_absolute() || !dest.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("png")) {
+        return Err("Choose an absolute PNG filename.".into());
+    }
+    if dest.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("Choose a PNG path without parent-directory segments.".into());
+    }
+    #[cfg(windows)]
+    {
+        if dest.components().any(|c| match c {
+            std::path::Component::Normal(s) => s.to_string_lossy().contains(':'),
+            _ => false,
+        }) { return Err("Alternate data stream paths are not supported.".into()); }
+        if let Some(std::path::Component::Prefix(prefix)) = dest.components().next() {
+            if matches!(prefix.kind(), std::path::Prefix::DeviceNS(_) | std::path::Prefix::Verbatim(_)) {
+                return Err("Device namespace paths are not supported.".into());
+            }
+        }
+    }
+    Ok(())
+}
 #[tauri::command]
 pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, device:String, path:String)->Result<String,String>{
     if window.label()!="main" {return Err("Only the main window can capture previews.".into());}
@@ -34,7 +56,7 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
     let outer_size=preview.outer_size().map_err(|e|e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let dest=Path::new(&path);
-        if !dest.is_absolute() || !dest.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("png")){return Err("Choose an absolute PNG filename.".into());}
+        validate_png_path(dest)?;
         let mut matches=xcap::Window::all().map_err(|e|e.to_string())?.into_iter().filter(|w|w.pid().ok()==Some(std::process::id()) && w.title().ok().as_deref()==Some(title.as_str()));
         let target=matches.next().ok_or("Native preview capture unavailable. On macOS check Screen Recording permission.")?;
         if matches.next().is_some(){return Err("Preview window identity is ambiguous.".into());}
@@ -67,6 +89,17 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
     }).await.map_err(|e|e.to_string())?
 }
 #[cfg(test)] mod tests {use super::*;
+#[test] fn png_path_validation(){
+    let root=std::env::temp_dir();
+    assert!(validate_png_path(&root.join("រូបភាព.PNG")).is_ok());
+    assert!(validate_png_path(Path::new("relative.png")).is_err());
+    assert!(validate_png_path(&root.join("image.jpg")).is_err());
+    assert!(validate_png_path(&root.join("folder").join("..").join("image.png")).is_err());
+    #[cfg(windows)] {
+        assert!(validate_png_path(&root.join("file.txt:stream.png")).is_err());
+    }
+}
+
 #[test] fn black_frame_detection(){
     let mut frame=image::RgbaImage::from_pixel(2,2,image::Rgba([0,0,0,255]));
     assert!(is_black_frame(&frame));
