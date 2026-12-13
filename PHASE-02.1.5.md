@@ -1,0 +1,2 @@
+# Phase 02.1.5
+Apply over Phase 02.1, not directly over Phase 01. Fixed mobile/tablet windows; desktop remains resizable. One window per device category, reused on subsequent opens. Rotation/preset changes apply when Native Preview is clicked again. Localhost must have a running project server. Fit-to-screen for native windows and automated GUI/runtime tests are deferred; existing embedded Fit remains available. `npm run test:all` runs build and Rust unit checks, not UI automation. Windows/macOS native execution requires local verification.

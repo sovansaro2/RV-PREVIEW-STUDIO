@@ -1,0 +1,2 @@
+# Phase 02.1 — Native preview prototype
+Adds an opt-in separate native webview window. Existing iframe modes remain unchanged. Split opens the selected mobile viewport only. Native window sizes are requested logical pixels, subject to OS constraints; not device emulation. Close native windows when done. No load verification, native split integration, or native zoom yet. The existing capability is scoped to main; no remote capability is added. Rust/Windows/macOS compilation has not been performed in the packaging environment.
