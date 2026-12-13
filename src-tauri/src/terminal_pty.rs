@@ -3,6 +3,7 @@
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 fn validated_size(rows: u16, cols: u16) -> Result<PtySize, String> {
     if !(1..=500).contains(&rows) || !(1..=500).contains(&cols) {
@@ -22,6 +23,7 @@ pub(crate) struct TerminalSession {
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
+    exit_status: Option<portable_pty::ExitStatus>,
 }
 
 impl TerminalSession {
@@ -33,10 +35,11 @@ impl TerminalSession {
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
         let child = pair.slave.spawn_command(command).map_err(|e| e.to_string())?;
         drop(pair.slave);
-        Ok((Self { writer, master: pair.master, child }, reader))
+        Ok((Self { writer, master: pair.master, child, exit_status: None }, reader))
     }
 
     pub(crate) fn write_input(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.try_wait()?.is_some() { return Err("Terminal shell has exited.".into()); }
         self.writer.write_all(bytes).and_then(|_| self.writer.flush())
             .map_err(|e| e.to_string())
     }
@@ -51,13 +54,37 @@ impl TerminalSession {
     }
 
     pub(crate) fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>, String> {
-        self.child.try_wait().map_err(|e| e.to_string())
+        if self.exit_status.is_none() {
+            self.exit_status = self.child.try_wait().map_err(|e| e.to_string())?;
+        }
+        Ok(self.exit_status.clone())
+    }
+
+    /// Poll without blocking on Child::wait. The reader must drain concurrently.
+    pub(crate) fn wait_for_exit(&mut self, timeout: Duration) -> Result<Option<portable_pty::ExitStatus>, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.try_wait()? { return Ok(Some(status)); }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() { return Ok(None); }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
+    /// Terminate the owned shell, not arbitrary processes or its entire tree.
+    pub(crate) fn terminate(&mut self, timeout: Duration) -> Result<portable_pty::ExitStatus, String> {
+        if let Some(status) = self.try_wait()? { return Ok(status); }
+        if let Err(err) = self.child.kill() {
+            if let Some(status) = self.try_wait()? { return Ok(status); }
+            return Err(format!("Could not terminate shell: {err}"));
+        }
+        self.wait_for_exit(timeout)?.ok_or_else(|| "Shell termination timed out.".into())
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        if !matches!(self.try_wait(), Ok(Some(_))) {
             // Best effort only; deterministic tree cleanup is not claimed here.
             let _ = self.child.kill();
         }
@@ -200,6 +227,10 @@ mod tests {
             assert!(Instant::now() < deadline, "shell exit timeout");
             thread::sleep(Duration::from_millis(20));
         }
+        let status = session.try_wait().expect("cached exit status").expect("exited");
+        assert_eq!(status.exit_code(), 0);
+        assert_eq!(session.terminate(Duration::ZERO).expect("already exited").exit_code(), 0);
+        assert!(session.write_input(b"unused").is_err());
         drop(session);
         // Reader drains during PTY close. Bound the wait for EOF.
         let end = Instant::now() + Duration::from_secs(5);
@@ -208,5 +239,35 @@ mod tests {
         }
         assert!(reader_thread.is_finished(), "PTY reader did not finish");
         reader_thread.join().expect("reader thread");
+    }
+
+    #[test]
+    fn shell_termination_is_idempotent() {
+        use std::thread;
+        #[cfg(windows)]
+        let command = {
+            let mut cmd = CommandBuilder::new("powershell.exe");
+            cmd.args(["-NoLogo", "-NoProfile"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let command = CommandBuilder::new("/bin/sh");
+        let (mut session, mut reader) = TerminalSession::spawn(command, 24, 80).expect("shell spawn");
+        let drain = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        assert!(session.wait_for_exit(Duration::ZERO).expect("running status").is_none());
+        let status = session.terminate(Duration::from_secs(10)).expect("terminate owned shell");
+        assert!(!status.success(), "terminated shell unexpectedly succeeded: {status:?}");
+        let again = session.terminate(Duration::ZERO).expect("repeat termination");
+        assert_eq!(status.exit_code(), again.exit_code());
+        assert!(session.try_wait().unwrap().is_some());
+        assert!(session.write_input(b"unused").is_err());
+        drop(session);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drain.is_finished() && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+        assert!(drain.is_finished(), "PTY reader did not finish after termination");
+        drain.join().expect("reader thread");
     }
 }
