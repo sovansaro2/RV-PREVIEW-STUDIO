@@ -1,3 +1,4 @@
+import { terminalRendererCheck } from './terminal-renderer-check.mjs';
 import { visualCheck } from './visual-check.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -66,6 +67,7 @@ try {
   const main=await connect(mainTarget);
   await until('Main UI',()=>main.evaluate(`!!document.querySelector('input[aria-label="Project URL"]')`));
   console.log('PASS: Automatic launch and main UI');
+  await terminalRendererCheck(main);
   await visualCheck(main);
   // Real React UI with controlled history fixture; native folder dialog is not exercised.
   const historyKey='rv-preview-studio.recent.v1';
