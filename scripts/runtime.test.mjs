@@ -182,7 +182,26 @@ try {
     await until('Screenshot UI saved',()=>main.evaluate(`document.querySelector('.capture-info')?.textContent.startsWith('PNG saved')`));
     assert(existsSync(uiPath),'Save As did not create PNG');
     const uiPng=readFileSync(uiPath);assert(uiPng.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),'Invalid UI PNG');
-    dialog('pixel',uiPath);
+    try {
+      dialog('pixel',uiPath);
+    } catch(error) {
+      const {cpSync,mkdirSync,mkdtempSync}=await import('node:fs');
+      const {homedir}=await import('node:os');
+
+      const root=join(homedir(),'Project-Backups','RV-Capture-Diagnostics');
+      mkdirSync(root,{recursive:true});
+      const output=mkdtempSync(join(root,'Phase05.2.4-'));
+
+      cpSync(captureDir,output,{recursive:true});
+
+      writeFileSync(join(output,'diagnostic.json'),JSON.stringify({
+        error:error.message,
+        createdAt:new Date().toISOString()
+      },null,2));
+
+      console.error('Screenshot diagnostics saved: '+output);
+      throw error;
+    }
     console.log('PASS: Screenshot UI, native Save As and fixture pixel content');
     await click('Screenshot');dialog('cancel');
     await until('Cancel restores button',()=>main.evaluate(`[...document.querySelectorAll('button')].some(b=>b.textContent==='Screenshot'&&!b.disabled)`));
