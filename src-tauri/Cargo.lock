@@ -2989,6 +2989,7 @@ version = "1.0.0"
 dependencies = [
  "image",
  "portable-pty",
+ "serde",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

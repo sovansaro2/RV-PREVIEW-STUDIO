@@ -32,17 +32,39 @@ mod tests {
     }
 }
 
-// One experimental session. Output is drained, not delivered to the UI yet.
+// One experimental session with bounded byte output.
 // No arbitrary shell input is exposed until the real-time renderer is connected.
 use crate::terminal_pty::TerminalSession;
 use portable_pty::CommandBuilder;
-use std::{io::Read, sync::Mutex, thread, time::{Duration, Instant}};
+use std::{io::Read, sync::{Arc, Mutex}, collections::VecDeque, thread, time::{Duration, Instant}};
 use tauri::Manager;
 
+const OUTPUT_LIMIT: usize = 256 * 1024;
+const READ_LIMIT: usize = 16 * 1024;
+#[derive(Default)]
+struct OutputBuffer { bytes: VecDeque<u8>, dropped: u64, eof: bool, error: Option<String> }
+#[derive(serde::Serialize)]
+pub struct OutputBatch { bytes: Vec<u8>, dropped: u64, eof: bool, error: Option<String> }
+impl OutputBuffer {
+    fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.bytes.len() == OUTPUT_LIMIT {
+                self.bytes.pop_front();
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.bytes.push_back(byte);
+        }
+    }
+    fn drain(&mut self) -> OutputBatch {
+        let n = self.bytes.len().min(READ_LIMIT);
+        OutputBatch { bytes: self.bytes.drain(..n).collect(), dropped: std::mem::take(&mut self.dropped), eof: self.eof && self.bytes.is_empty(), error: self.error.clone() }
+    }
+}
 struct Active {
     id: String,
     session: TerminalSession,
     reader: thread::JoinHandle<()>,
+    output: Arc<Mutex<OutputBuffer>>,
 }
 #[derive(Default)]
 struct Registry { active: Option<Active>, next: u64, shutting_down: bool }
@@ -98,11 +120,22 @@ pub async fn terminal_create(window: tauri::WebviewWindow, app: tauri::AppHandle
         reg.next = reg.next.checked_add(1).ok_or_else(|| "Session identifiers exhausted.".to_string())?;
         let id = format!("terminal-{}", reg.next);
         let (session, mut reader) = TerminalSession::spawn(shell(), rows, cols)?;
-        let reader = thread::Builder::new().name("rv-terminal-drain".into()).spawn(move || {
+        let output = Arc::new(Mutex::new(OutputBuffer::default()));
+        let target = Arc::clone(&output);
+        let reader = thread::Builder::new().name("rv-terminal-output".into()).spawn(move || {
             let mut buf = [0u8; 4096];
-            while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+            loop {
+                let result = reader.read(&mut buf);
+                let Ok(mut output) = target.lock() else { break; };
+                match result {
+                    Ok(0) => { output.eof = true; break; }
+                    Ok(n) => output.push(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => { output.error = Some(e.to_string()); output.eof = true; break; }
+                }
+            }
         }).map_err(|e| e.to_string())?;
-        reg.active = Some(Active { id: id.clone(), session, reader });
+        reg.active = Some(Active { id: id.clone(), session, reader, output });
         Ok(id)
     }).await
 }
@@ -151,5 +184,43 @@ mod session_tests {
     #[test]
     fn unknown_session_rejected() {
         assert!(active_mut(&mut Registry::default(), "terminal-1").is_err());
+    }
+}
+
+// Polling delivers raw bytes, not independently decoded UTF-8 chunks.
+#[tauri::command]
+pub async fn terminal_read(window: tauri::WebviewWindow, app: tauri::AppHandle, session_id: String) -> Result<OutputBatch, String> {
+    authorize(&window)?;
+    operate(app, move |reg| {
+        let active = active_mut(reg, &session_id)?;
+        let mut output = active.output.lock().map_err(|_| "Terminal output unavailable.".to_string())?;
+        Ok(output.drain())
+    }).await
+}
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    #[test]
+    fn output_preserves_raw_bytes_and_order() {
+        let mut b = OutputBuffer::default();
+        let data = "ខ្មែរ 🌿\x1b[6n".as_bytes();
+        for chunk in data.chunks(2) { b.push(chunk); }
+        assert_eq!(b.drain().bytes, data);
+        assert!(b.drain().bytes.is_empty());
+    }
+    #[test]
+    fn output_is_bounded_and_reports_loss() {
+        let mut b = OutputBuffer::default();
+        b.push(&vec![1; OUTPUT_LIMIT]); b.push(&[2,3]);
+        assert_eq!(b.bytes.len(), OUTPUT_LIMIT);
+        let first = b.drain(); assert_eq!(first.dropped, 2); assert_eq!(first.bytes.len(), READ_LIMIT);
+        let mut last = first.bytes;
+        while !b.bytes.is_empty() { let next = b.drain(); assert_eq!(next.dropped, 0); last.extend(next.bytes); }
+        assert_eq!(&last[OUTPUT_LIMIT-2..], &[2,3]);
+    }
+    #[test]
+    fn eof_waits_for_pending_bytes() {
+        let mut b = OutputBuffer::default(); b.push(&vec![7; READ_LIMIT+1]); b.eof = true;
+        assert!(!b.drain().eof); assert!(b.drain().eof);
     }
 }

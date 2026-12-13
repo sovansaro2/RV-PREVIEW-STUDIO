@@ -30,11 +30,28 @@ export async function terminalIpcCheck(main, restricted) {
     await reject('terminal_resize',{sessionId:id,rows:501,cols:80},/Terminal dimensions/);
     await reject('terminal_close',{sessionId:'missing'},/Unknown terminal session/);
     assert.equal((await call('terminal_resize',{sessionId:id,rows:40,cols:120})).kind,'allowed');
+    await reject('terminal_read',{sessionId:'missing'},/Unknown terminal session/);
+    let bytes=[];
+    const deadline=Date.now()+10000;
+    while(Date.now()<deadline && !bytes.length) {
+      const r=await call('terminal_read',{sessionId:id});
+      assert.equal(r.kind,'allowed',JSON.stringify(r));
+      assert(Array.isArray(r.value.bytes));
+      assert(r.value.bytes.length<=16384);
+      assert(r.value.bytes.every(b=>Number.isInteger(b)&&b>=0&&b<=255));
+      assert.equal(r.value.dropped,0);
+      assert.equal(r.value.error,null);
+      bytes.push(...r.value.bytes);
+      if(!bytes.length) await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert(bytes.length>0,'Expected native shell startup output');
+    console.log('PASS: Terminal native startup output delivered as bounded raw bytes');
     // Check every registered lifecycle API against the remote preview while a real session exists.
     for(const [command,args] of [
       ['terminal_create',{rows:24,cols:80}],
       ['terminal_status',{sessionId:id}],
       ['terminal_resize',{sessionId:id,rows:24,cols:80}],
+      ['terminal_read',{sessionId:id}],
       ['terminal_close',{sessionId:id}]
     ]) {
       const remoteResult=await invoke(restricted,command,args);
