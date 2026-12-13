@@ -1,33 +1,119 @@
 import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 
+type Batch = { bytes: number[]; dropped: number; eof: boolean; error: string | null };
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+// A single owner across mount/unmount, including React StrictMode and rapid reopen.
+let lifecycle: Promise<void> = Promise.resolve();
+const busy = (e: unknown) => String(e).includes('Terminal session busy or unavailable.');
+async function call<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await invoke<T>(command, args); }
+    catch (e) { if (!busy(e) || attempt >= 20) throw e; await sleep(50); }
+  }
+}
+
 export default function Renderer() {
   const host = useRef<HTMLDivElement>(null);
   const [dimensions, setDimensions] = useState('');
+  const [status, setStatus] = useState('Connecting…');
+  const [sessionId, setSessionId] = useState('');
   useEffect(() => {
     const element = host.current!;
-    const terminal = new Terminal({ disableStdin: true, fontFamily: 'Consolas, Menlo, monospace', fontSize: 13, scrollback: 5000, cursorBlink: false, theme: { background: '#0b141c', foreground: '#d5e3ed', cursor: '#a6cfca' } });
+    const terminal = new Terminal({ fontFamily: 'Consolas, Menlo, monospace', fontSize: 13, scrollback: 5000, cursorBlink: false, theme: { background: '#0b141c', foreground: '#d5e3ed', cursor: '#a6cfca' } });
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(element);
-    let frame = 0;
+    let stopped = false, frame = 0, ready = false, id = '', queued = 0, overflow = false;
+    let fitted: {rows:number;cols:number} | null = null;
+    const input: Uint8Array[] = [];
+    const encoder = new TextEncoder();
+    const report = (text: string) => { if (!stopped) setStatus(text); };
+    const enqueue = (bytes: Uint8Array) => {
+      if (stopped || !ready || !bytes.length || overflow) return;
+      if (queued + bytes.length > 64 * 1024) { overflow = true; return; }
+      for (let i = 0; i < bytes.length; i += 4096) input.push(bytes.slice(i, i + 4096));
+      queued += bytes.length;
+    };
+    const data = terminal.onData(value => enqueue(encoder.encode(value)));
+    const binary = terminal.onBinary(value => enqueue(Uint8Array.from(value, c => c.charCodeAt(0))));
+    // Do not let a pasted newline or control sequence execute a command automatically.
+    const paste = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData('text/plain');
+      if (!ready || text === undefined || /[\x00-\x1f\x7f-\x9f]/.test(text)) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        report('Paste blocked: use a single line');
+      }
+    };
+    element.addEventListener('paste', paste, true);
     const resize = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
-        if (!element.clientWidth || !element.clientHeight) return;
+        if (stopped || !element.clientWidth || !element.clientHeight) return;
         fit.fit();
+        if (terminal.cols > 500 || terminal.rows > 500) terminal.resize(Math.min(500, terminal.cols), Math.min(500, terminal.rows));
+        fitted = { rows: terminal.rows, cols: terminal.cols };
         setDimensions(`${terminal.cols} × ${terminal.rows}`);
       });
     };
     const observer = new ResizeObserver(resize);
-    observer.observe(element);
-    resize();
-    terminal.writeln('\x1b[36mRV Terminal\x1b[0m');
-    terminal.writeln('Renderer preview - shell not connected.');
-    return () => { observer.disconnect(); cancelAnimationFrame(frame); terminal.dispose(); };
+    observer.observe(element); resize();
+    const run = async () => {
+      let final = 'Disconnected';
+      try {
+        for (let i=0; !fitted && !stopped && i<100; i++) await sleep(50);
+        if (stopped) return;
+        if (!fitted) throw new Error('Terminal has no fitted dimensions');
+        let size = fitted;
+        id = await call<string>('terminal_create', size);
+        if (stopped) return;
+        ready = true; setSessionId(id); report('Connected'); terminal.focus();
+        // Single in-flight command avoids overlapping access to the native registry.
+        while (!stopped) {
+          if (overflow) throw new Error('Input queue limit reached; reconnect to continue');
+          const chunk = input.shift();
+          if (chunk) { queued -= chunk.length; await call('terminal_write', { sessionId: id, bytes: Array.from(chunk) }); }
+          if (stopped) break;
+          const next = fitted;
+          if (next && (next.rows !== size.rows || next.cols !== size.cols)) {
+            await call('terminal_resize', { sessionId: id, ...next }); size = next;
+          }
+          if (stopped) break;
+          const batch = await call<Batch>('terminal_read', { sessionId: id });
+          if (stopped) break;
+          if (batch.dropped) throw new Error(`Output overflow: ${batch.dropped} bytes lost`);
+          if (batch.bytes.length) {
+            // xterm decodes UTF-8 across chunks and emits DSR replies via onData.
+            await new Promise<void>(resolve => terminal.write(Uint8Array.from(batch.bytes), resolve));
+          }
+          if (stopped) break;
+          if (batch.error) throw new Error(batch.error);
+          if (batch.eof) { final = 'Shell exited'; break; }
+          if (!input.length && !batch.bytes.length) await sleep(35);
+        }
+      } catch (e) { final = `Terminal error: ${String(e)}`; }
+      finally {
+        ready = false; input.length = 0; queued = 0;
+        if (id) {
+          try { await call('terminal_close', { sessionId: id }); }
+          catch (e) { final = `Close failed: ${String(e)}`; }
+        }
+        if (!stopped) { setSessionId(''); report(final); }
+      }
+    };
+    // Closing during a pending xterm write must not strand its callback on dispose.
+    const owned = lifecycle.catch(() => {}).then(run);
+    lifecycle = owned;
+    return () => {
+      stopped = true; ready = false;
+      observer.disconnect(); cancelAnimationFrame(frame);
+      element.removeEventListener('paste', paste, true); data.dispose(); binary.dispose();
+      // Keep the renderer alive until the in-flight parser callback completes.
+      void owned.then(() => terminal.dispose(), () => terminal.dispose());
+    };
   }, []);
-  return <><div ref={host} className="rv-terminal-host" aria-label="Terminal renderer"/><div className="rv-terminal-status">Renderer only <span>{dimensions}</span></div></>;
+  return <><div ref={host} className="rv-terminal-host" aria-label="Terminal renderer"/><div className="rv-terminal-status" data-session-id={sessionId}><span role="status">{status}</span><span>{dimensions}</span></div></>;
 }
-
