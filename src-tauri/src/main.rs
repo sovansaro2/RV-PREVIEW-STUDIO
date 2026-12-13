@@ -95,8 +95,8 @@ fn open_preview(app: &tauri::AppHandle, window: &WebviewWindow, url: &str, width
 
 fn main() {
     tauri::Builder::default().plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![open_native_preview, open_native_split, local_probe::check_local_server, refresh::refresh_native_previews, dev_server::start_dev_server, dev_server::stop_dev_server, dev_server::dev_server_status, screenshot::capture_preview_png, terminal_ipc::terminal_ipc_probe])
-        .manage(dev_server::ServerState::default()).build(tauri::generate_context!()).expect("RV Preview Studio failed to start").run(|app, event| { if matches!(event, tauri::RunEvent::Exit) { let _ = dev_server::stop(app); } });
+        .invoke_handler(tauri::generate_handler![open_native_preview, open_native_split, local_probe::check_local_server, refresh::refresh_native_previews, dev_server::start_dev_server, dev_server::stop_dev_server, dev_server::dev_server_status, screenshot::capture_preview_png, terminal_ipc::terminal_ipc_probe, terminal_ipc::terminal_create, terminal_ipc::terminal_status, terminal_ipc::terminal_resize, terminal_ipc::terminal_close])
+        .manage(dev_server::ServerState::default()).manage(terminal_ipc::TerminalState::default()).build(tauri::generate_context!()).expect("RV Preview Studio failed to start").run(|app, event| { if matches!(event, tauri::RunEvent::Exit) { terminal_ipc::shutdown(app); let _ = dev_server::stop(app); } });
 }
 #[cfg(test)]
 mod tests {

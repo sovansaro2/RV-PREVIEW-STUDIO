@@ -12,4 +12,52 @@ export async function terminalIpcCheck(main, restricted) {
   const remote=await probe(restricted,{rows:24,cols:80});
   assert(['rejected','unavailable'].includes(remote?.kind),'Remote terminal IPC unexpectedly allowed');
   console.log('PASS: Terminal IPC authorized main, invalid dimensions rejected, remote preview blocked');
+  async function invoke(client, command, args) {
+    return client.evaluate(`(async()=>{const bridge=window.__TAURI_INTERNALS__;if(typeof bridge?.invoke!=='function')return {kind:'unavailable'};try{return {kind:'allowed',value:(await bridge.invoke(${JSON.stringify(command)},${JSON.stringify(args)}))??null}}catch(e){return {kind:'rejected',reason:String(e)}}})()`);
+  }
+  const call=(command,args)=>invoke(main,command,args);
+  const reject=async(command,args,pattern)=>{const r=await call(command,args);assert.equal(r.kind,'rejected');assert.match(r.reason,pattern);};
+  await reject('terminal_create',{rows:0,cols:80},/Terminal dimensions/);
+  await reject('terminal_status',{sessionId:'missing'},/Unknown terminal session/);
+  let id;
+  try {
+    const created=await call('terminal_create',{rows:24,cols:80});
+    assert.equal(created.kind,'allowed',JSON.stringify(created));
+    id=created.value;
+    assert.match(id,/^terminal-\d+$/);
+    assert.deepEqual(await call('terminal_status',{sessionId:id}),{kind:'allowed',value:null});
+    await reject('terminal_create',{rows:24,cols:80},/already exists/);
+    await reject('terminal_resize',{sessionId:id,rows:501,cols:80},/Terminal dimensions/);
+    await reject('terminal_close',{sessionId:'missing'},/Unknown terminal session/);
+    assert.equal((await call('terminal_resize',{sessionId:id,rows:40,cols:120})).kind,'allowed');
+    // Check every registered lifecycle API against the remote preview while a real session exists.
+    for(const [command,args] of [
+      ['terminal_create',{rows:24,cols:80}],
+      ['terminal_status',{sessionId:id}],
+      ['terminal_resize',{sessionId:id,rows:24,cols:80}],
+      ['terminal_close',{sessionId:id}]
+    ]) {
+      const remoteResult=await invoke(restricted,command,args);
+      assert(['rejected','unavailable'].includes(remoteResult.kind),`Remote ${command} unexpectedly allowed`);
+      if(remoteResult.kind==='rejected') assert(!/already exists|Unknown terminal session|Terminal dimensions|busy/.test(remoteResult.reason),`Remote ${command} reached session logic: ${remoteResult.reason}`);
+    }
+    assert.deepEqual(await call('terminal_status',{sessionId:id}),{kind:'allowed',value:null});
+    const closed=await call('terminal_close',{sessionId:id});
+    assert.equal(closed.kind,'allowed',JSON.stringify(closed));
+    assert(Number.isInteger(closed.value));
+    await reject('terminal_status',{sessionId:id},/Unknown terminal session/);
+    await reject('terminal_close',{sessionId:id},/Unknown terminal session/);
+    const previous=id; id=undefined;
+    const reopened=await call('terminal_create',{rows:24,cols:80});
+    assert.equal(reopened.kind,'allowed',JSON.stringify(reopened));
+    id=reopened.value;
+    assert.notEqual(id,previous);
+    await reject('terminal_close',{sessionId:previous},/Unknown terminal session/);
+    assert.equal((await call('terminal_close',{sessionId:id})).kind,'allowed');
+    id=undefined;
+    console.log('PASS: Terminal session create/status/resize/close, stale IDs and remote IPC blocked');
+  } finally {
+    if(id) await call('terminal_close',{sessionId:id});
+  }
+
 }
