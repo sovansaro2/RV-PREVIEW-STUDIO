@@ -52,12 +52,49 @@ export async function terminalIpcCheck(main, restricted) {
       ['terminal_status',{sessionId:id}],
       ['terminal_resize',{sessionId:id,rows:24,cols:80}],
       ['terminal_read',{sessionId:id}],
+      ['terminal_write',{sessionId:id,bytes:[13]}],
       ['terminal_close',{sessionId:id}]
     ]) {
       const remoteResult=await invoke(restricted,command,args);
       assert(['rejected','unavailable'].includes(remoteResult.kind),`Remote ${command} unexpectedly allowed`);
       if(remoteResult.kind==='rejected') assert(!/already exists|Unknown terminal session|Terminal dimensions|busy/.test(remoteResult.reason),`Remote ${command} reached session logic: ${remoteResult.reason}`);
     }
+    await reject('terminal_write',{sessionId:'missing',bytes:[13]},/Unknown terminal session/);
+    await reject('terminal_write',{sessionId:id,bytes:[]},/Terminal input must contain/);
+    await reject('terminal_write',{sessionId:id,bytes:Array(4097).fill(65)},/Terminal input must contain/);
+    const write=async data=>{
+      const r=await call('terminal_write',{sessionId:id,bytes:Array.from(Buffer.from(data,'utf8'))});
+      assert.equal(r.kind,'allowed',JSON.stringify(r));
+    };
+    // Test harness acts as a minimal emulator; production xterm must answer DSR itself.
+    let stream=Buffer.from(bytes), scanned=0, replies=0, sent=false, found=false;
+    const begin=Date.now(), marker=Buffer.from('RV_IPC_'+'ROUNDTRIP_OK');
+    const query=Buffer.from('\x1b[6n');
+    while(Date.now()-begin<25000) {
+      let pos;
+      while((pos=stream.indexOf(query,scanned))!==-1) {
+        scanned=pos+query.length;
+        assert(++replies<=32,'Excessive DSR requests');
+        await write('\x1b[1;1R');
+      }
+      scanned=Math.max(scanned,stream.length-query.length+1);
+      if(sent && stream.includes(marker)) {found=true;break;}
+      if(!sent && Date.now()-begin>=3000) {
+        // The complete marker is absent from echoed command text.
+        await write("[Console]::WriteLine(('RV_IPC_' + 'ROUNDTRIP_OK'))\r");
+        sent=true;
+      }
+      const r=await call('terminal_read',{sessionId:id});
+      assert.equal(r.kind,'allowed',JSON.stringify(r));
+      assert.equal(r.value.dropped,0);
+      assert.equal(r.value.error,null);
+      assert.equal(r.value.eof,false);
+      stream=Buffer.concat([stream,Buffer.from(r.value.bytes)]);
+      assert(stream.length<=262144,'Test output exceeded limit');
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert(found,`Native shell roundtrip timed out; DSR replies: ${replies}; output: ${JSON.stringify(stream.toString('utf8').slice(-1500))}`);
+    console.log('PASS: Terminal input validation, ConPTY response and native IPC roundtrip');
     assert.deepEqual(await call('terminal_status',{sessionId:id}),{kind:'allowed',value:null});
     const closed=await call('terminal_close',{sessionId:id});
     assert.equal(closed.kind,'allowed',JSON.stringify(closed));

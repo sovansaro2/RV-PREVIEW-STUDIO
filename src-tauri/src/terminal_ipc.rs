@@ -33,7 +33,7 @@ mod tests {
 }
 
 // One experimental session with bounded byte output.
-// No arbitrary shell input is exposed until the real-time renderer is connected.
+// Input is exposed only through the authorized, bounded write command.
 use crate::terminal_pty::TerminalSession;
 use portable_pty::CommandBuilder;
 use std::{io::Read, sync::{Arc, Mutex}, collections::VecDeque, thread, time::{Duration, Instant}};
@@ -222,5 +222,31 @@ mod output_tests {
     fn eof_waits_for_pending_bytes() {
         let mut b = OutputBuffer::default(); b.push(&vec![7; READ_LIMIT+1]); b.eof = true;
         assert!(!b.drain().eof); assert!(b.drain().eof);
+    }
+}
+
+const INPUT_LIMIT: usize = 4096;
+fn validate_input(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() > INPUT_LIMIT {
+        return Err("Terminal input must contain 1 to 4096 bytes.".into());
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn terminal_write(window: tauri::WebviewWindow, app: tauri::AppHandle, session_id: String, bytes: Vec<u8>) -> Result<(), String> {
+    authorize(&window)?;
+    validate_input(&bytes)?;
+    operate(app, move |reg| active_mut(reg, &session_id)?.session.write_input(&bytes)).await
+}
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    #[test]
+    fn input_size_bounded() {
+        assert!(validate_input(&[]).is_err());
+        assert!(validate_input(&vec![0; INPUT_LIMIT + 1]).is_err());
+        assert!(validate_input(&vec![0; INPUT_LIMIT]).is_ok());
+        assert!(validate_input(b"\x1b[1;1R").is_ok());
+        assert!(validate_input("ខ្មែរ".as_bytes()).is_ok());
     }
 }
