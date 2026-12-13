@@ -144,6 +144,32 @@ try {
   historyMain=null;
   await main.evaluate(`setTimeout(()=>location.reload(),50);true`);await sleep(1000);
   await until('Clean main UI',()=>main.evaluate(`!!document.querySelector('input[aria-label="Project URL"]')&&!document.querySelector('.project-bar')`));
+  // Exercise real UI errors and recovery using only local fixture servers.
+  async function connectionDraft(value){await main.evaluate(`(()=>{const e=document.querySelector('input[aria-label="Project URL"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);}
+  async function connectionClick(text){await main.evaluate(`(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b||b.disabled)throw Error('Connection control unavailable');b.click();return true})()`);}
+  async function connectionFailure(pattern){await until('Connection failure visible',async()=>{const s=await main.evaluate(`({error:document.querySelector('[role="alert"]')?.textContent||'',idle:!document.querySelector('input[aria-label="Project URL"]').disabled})`);return s.idle&&pattern.test(s.error)});}
+  async function connectionReady(address){await until('Recovered web preview',()=>main.evaluate(`!document.querySelector('[role="alert"]')&&!document.querySelector('input[aria-label="Project URL"]').disabled&&[...document.querySelectorAll('.workspace iframe')].length>0&&[...document.querySelectorAll('.workspace iframe')].every(f=>new URL(f.src).href===${JSON.stringify(new URL(address).href)})`));}
+  await connectionDraft('http://localhost:99999');await connectionClick('Open URL');
+  await connectionFailure(/Enter a valid HTTP or HTTPS URL/);
+  assert.equal(await main.evaluate(`document.querySelectorAll('.workspace iframe').length`),0);
+  await connectionDraft(fixture);await connectionClick('Retry');await connectionReady(fixture);
+  console.log('PASS: Invalid URL and corrected URL Retry through UI');
+  const recoveryPort=await freePort();const recoveryUrl=`http://127.0.0.1:${recoveryPort}/`;
+  const recoveryToken='rv-recovery-'+Date.now();
+  let recoveryServer;
+  try {
+    await main.evaluate(`window.__rvRetainedFrames=[...document.querySelectorAll('.workspace iframe')];window.__rvRecovered=false;window.addEventListener('message',e=>{if(e.data===${JSON.stringify(recoveryToken)}&&e.origin===${JSON.stringify(new URL(recoveryUrl).origin)}&&[...document.querySelectorAll('.workspace iframe')].some(f=>f.contentWindow===e.source))window.__rvRecovered=true});true`);
+    await connectionDraft(recoveryUrl);await connectionClick('Open URL');await connectionFailure(/Local server is not reachable/);
+    assert(await main.evaluate(`window.__rvRetainedFrames.length>0&&window.__rvRetainedFrames.every(f=>f.isConnected&&f.src===${JSON.stringify(fixture)})`),'Previous preview was replaced on failure');
+    recoveryServer=createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end(`<script>parent.postMessage(${JSON.stringify(recoveryToken)},'http://127.0.0.1:1420')</script>`)});
+    await listen(recoveryServer,recoveryPort);
+    await connectionClick('Retry');await connectionReady(recoveryUrl);
+    await until('Recovered page script executed',()=>main.evaluate('window.__rvRecovered===true'));
+    console.log('PASS: Unreachable server preserves preview and Retry renders recovered server');
+  } finally {if(recoveryServer){recoveryServer.closeAllConnections();await new Promise(r=>recoveryServer.close(r));}}
+  await main.evaluate(`setTimeout(()=>location.reload(),50);true`);await sleep(1000);
+  await until('Reset main UI after connection tests',()=>main.evaluate(`!!document.querySelector('input[aria-label="Project URL"]')&&!document.querySelector('.workspace iframe')&&!document.querySelector('[role="alert"]')`));
+
 
   await main.evaluate(`(()=>{const e=document.querySelector('input[aria-label="Project URL"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(fixture)});e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
   async function click(text){await main.evaluate(`(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b||b.disabled)throw Error('Button unavailable');b.click();return true})()`);}
