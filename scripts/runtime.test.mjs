@@ -50,7 +50,7 @@ try {
   const debug=await freePort();
   const exe=resolve('src-tauri/target/debug/rv-preview-studio.exe');
   assert(existsSync(exe),'Native executable missing; run test:all first');
-  server=createServer((req,res)=>{ const id=++requests; res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>RV Runtime Fixture</title><body data-load="${id}">RV RUNTIME FIXTURE</body>`); });
+  server=createServer((req,res)=>{ const id=++requests; res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>RV Runtime Fixture</title><body style="background:#2468ac" data-load="${id}">RV RUNTIME FIXTURE</body>`); });
   const port=await listen(server); const fixture=`http://127.0.0.1:${port}/fixture`;
   launch(process.execPath,[resolve('node_modules/vite/bin/vite.js'),'--host','127.0.0.1','--port','1420','--strictPort']);
   await until('Vite',async()=> (await fetch('http://127.0.0.1:1420',{signal:AbortSignal.timeout(1000)})).ok);
@@ -160,8 +160,29 @@ try {
       const result=await main.evaluate(`window.__TAURI_INTERNALS__.invoke('capture_preview_png',${JSON.stringify({device,path})})`);
       const png=readFileSync(path);assert(png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),'Invalid PNG signature');
       const w=png.readUInt32BE(16),h=png.readUInt32BE(20);assert(w>0&&h>0);assert(result.includes(`${w} × ${h}`),'PNG dimensions mismatch');
+      const original=Buffer.from(png);
+      await assert.rejects(main.evaluate(`window.__TAURI_INTERNALS__.invoke('capture_preview_png',${JSON.stringify({device,path})})`));
+      assert(readFileSync(path).equals(original),'Existing PNG was modified');
       console.log(`PASS: ${device} PNG capture ${w}x${h}`);
     }
+    console.log('PASS: Existing PNG files protected from overwrite');
+    await click('Mobile');
+    const uiPath=join(captureDir,'ui-save.png');
+    function dialog(action,path='') {
+      const r=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',resolve('scripts/save-dialog-probe.ps1'),String(app.pid),action,path],{encoding:'utf8',timeout:25000,windowsHide:true});
+      assert.equal(r.status,0,([r.stdout,r.stderr,r.error?.message].filter(Boolean).join('\n')||'Save dialog automation failed'));
+    }
+    await click('Screenshot');dialog('save',uiPath);
+    await until('Screenshot UI saved',()=>main.evaluate(`document.querySelector('.capture-info')?.textContent.startsWith('PNG saved')`));
+    assert(existsSync(uiPath),'Save As did not create PNG');
+    const uiPng=readFileSync(uiPath);assert(uiPng.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),'Invalid UI PNG');
+    dialog('pixel',uiPath);
+    console.log('PASS: Screenshot UI, native Save As and fixture pixel content');
+    await click('Screenshot');dialog('cancel');
+    await until('Cancel restores button',()=>main.evaluate(`[...document.querySelectorAll('button')].some(b=>b.textContent==='Screenshot'&&!b.disabled)`));
+    assert.equal(await main.evaluate(`document.querySelector('.capture-info')?.textContent||''`),'');
+    assert(readFileSync(uiPath).equals(uiPng),'Cancel modified saved PNG');
+    console.log('PASS: Native Save As cancellation');
   } finally {rmSync(captureDir,{recursive:true,force:true});}
   console.log('ALL WINDOWS RUNTIME TESTS PASSED');
 } catch(e){console.error('RUNTIME FAIL:',e.message);process.exitCode=1;}
