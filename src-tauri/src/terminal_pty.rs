@@ -1,7 +1,8 @@
-//! Native PTY allocation only. No shell or IPC is exposed at this stage.
+//! Native PTY allocation and shell byte streams. No IPC is exposed.
 #![allow(dead_code)]
 
-use portable_pty::{native_pty_system, PtyPair, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
+use std::io::{Read, Write};
 
 pub(crate) fn open_terminal(rows: u16, cols: u16) -> Result<PtyPair, String> {
     if !(1..=500).contains(&rows) || !(1..=500).contains(&cols) {
@@ -10,6 +11,44 @@ pub(crate) fn open_terminal(rows: u16, cols: u16) -> Result<PtyPair, String> {
     native_pty_system()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .map_err(|err| format!("Could not open native terminal: {err}"))
+}
+
+/// Internal shell session. Full process-tree cleanup is a later phase.
+pub(crate) struct TerminalSession {
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+impl TerminalSession {
+    pub(crate) fn spawn(command: CommandBuilder, rows: u16, cols: u16)
+        -> Result<(Self, Box<dyn Read + Send>), String>
+    {
+        let pair = open_terminal(rows, cols)?;
+        let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let child = pair.slave.spawn_command(command).map_err(|e| e.to_string())?;
+        drop(pair.slave);
+        Ok((Self { writer, master: pair.master, child }, reader))
+    }
+
+    pub(crate) fn write_input(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.writer.write_all(bytes).and_then(|_| self.writer.flush())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>, String> {
+        self.child.try_wait().map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            // Best effort only; deterministic tree cleanup is not claimed here.
+            let _ = self.child.kill();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -29,5 +68,108 @@ mod tests {
         let size = pair.master.get_size().expect("PTY dimensions");
         assert_eq!((size.rows, size.cols), (24, 80));
         drop(pair);
+    }
+
+    #[test]
+    fn shell_input_output_roundtrip() {
+        use std::{sync::mpsc, thread, time::{Duration, Instant}};
+        #[cfg(windows)]
+        let command = {
+            let mut cmd = CommandBuilder::new("powershell.exe");
+            cmd.args(["-NoLogo", "-NoProfile"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "printf 'RV_PTY_READY\\n'; IFS= read -r line; printf 'RV_PTY_%s\\n' \"$line\""]);
+            cmd
+        };
+        let (mut session, mut reader) = TerminalSession::spawn(command, 24, 80)
+            .expect("shell spawn");
+        let (tx, rx) = mpsc::channel();
+        let reader_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Err(err) => { eprintln!("PTY read error: {err}"); break; },
+                    Ok(n) => if tx.send(buf[..n].to_vec()).is_err() { break; },
+                }
+            }
+        });
+        // Interactive Windows PowerShell: do not depend on a startup marker from
+        // a separate -Command script. Echo cannot contain the assembled marker.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut output = Vec::new();
+        let marker = b"RV_PTY_OUTPUT_OK";
+        #[cfg(windows)]
+        {
+            let start = Instant::now();
+            let mut sent = false;
+            let mut scan = 0usize;
+            while !output.windows(marker.len()).any(|w| w == marker) {
+                if Instant::now() >= deadline {
+                    panic!("PowerShell output timeout; raw output: {:?}", String::from_utf8_lossy(&output));
+                }
+                if let Some(status) = session.try_wait().expect("shell status") {
+                    panic!("PowerShell exited early: {status:?}; raw output: {:?}", String::from_utf8_lossy(&output));
+                }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(chunk) => output.extend(chunk),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {},
+                    Err(err) => panic!("PTY reader disconnected: {err}; raw output: {:?}", String::from_utf8_lossy(&output)),
+                }
+                // ConPTY can request the initial cursor position before emitting
+                // a prompt. This headless test starts with a blank 80x24 screen.
+                while scan + 4 <= output.len() {
+                    if &output[scan..scan + 4] == b"\x1b[6n" {
+                        session.write_input(b"\x1b[1;1R").expect("cursor position response");
+                        eprintln!("Answered ConPTY cursor position request");
+                        scan += 4;
+                    } else { scan += 1; }
+                }
+                if !sent && start.elapsed() >= Duration::from_secs(3) {
+                    session.write_input(b"[Console]::WriteLine(('RV_PTY_' + 'OUTPUT_OK'))\r").expect("PTY input");
+                    sent = true;
+                }
+                assert!(output.len() <= 256 * 1024, "unexpected excessive output");
+            }
+            session.write_input(b"exit 0\r").expect("shell exit input");
+        }
+        #[cfg(not(windows))]
+        {
+            let ready = b"RV_PTY_READY";
+            while !output.windows(ready.len()).any(|w| w == ready) {
+                let chunk = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|err| panic!("shell ready: {err}; raw output: {:?}", String::from_utf8_lossy(&output)));
+                output.extend(chunk);
+                assert!(output.len() <= 256 * 1024, "unexpected excessive output");
+            }
+            session.write_input(b"OUTPUT_OK\n").expect("PTY input");
+            while !output.windows(marker.len()).any(|w| w == marker) {
+                let chunk = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|err| panic!("shell output: {err}; raw output: {:?}", String::from_utf8_lossy(&output)));
+                output.extend(chunk);
+                assert!(output.len() <= 256 * 1024, "unexpected excessive output");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = session.try_wait().expect("shell status") {
+                assert!(status.success(), "shell failed: {status:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell exit timeout");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(session);
+        // Reader drains during PTY close. Bound the wait for EOF.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !reader_thread.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(reader_thread.is_finished(), "PTY reader did not finish");
+        reader_thread.join().expect("reader thread");
     }
 }
