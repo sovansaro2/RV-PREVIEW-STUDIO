@@ -5,6 +5,11 @@ fn crop_rect(x:i64,y:i64,w:u32,h:u32,iw:u32,ih:u32)->Result<(u32,u32,u32,u32),St
     if x<0 || y<0 || w==0 || h==0 || x+w as i64>iw as i64 || y+h as i64>ih as i64 {return Err("Capture geometry does not match the preview. Restore the window and retry.".into());}
     Ok((x as u32,y as u32,w,h))
 }
+// A completely black frame can be transient during native compositor updates.
+// A genuinely black page remains valid: retry is bounded, never rejected by color.
+fn is_black_frame(frame:&image::RgbaImage)->bool {
+    !frame.is_empty() && frame.pixels().all(|p| p[0]==0 && p[1]==0 && p[2]==0)
+}
 #[tauri::command]
 pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, device:String, path:String)->Result<String,String>{
     if window.label()!="main" {return Err("Only the main window can capture previews.".into());}
@@ -26,6 +31,8 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
         if target.is_minimized().map_err(|e|e.to_string())? {return Err("Restore the preview first.".into());}
         let tx=target.x().map_err(|e|e.to_string())?;
         let ty=target.y().map_err(|e|e.to_string())?;
+        let mut crop = None;
+        for attempt in 0..3 {
         let image=target.capture_image().map_err(|e|format!("Capture failed: {e}"))?;
         #[cfg(target_os="windows")]
         let (x,y)=(pos.x as i64-tx as i64,pos.y as i64-ty as i64);
@@ -39,7 +46,14 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
         #[cfg(not(target_os="windows"))]
         let _=(tx,ty);
         let (x,y,w,h)=crop_rect(x,y,size.width,size.height,image.width(),image.height())?;
-        let crop=image::imageops::crop_imm(&image,x,y,w,h).to_image();
+        let frame=image::imageops::crop_imm(&image,x,y,w,h).to_image();
+        let retry=is_black_frame(&frame) && attempt<2;
+        crop=Some(frame);
+        if !retry {break;}
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let crop=crop.ok_or("No capture frame available.")?;
+        let (w,h)=crop.dimensions();
         let mut bytes=std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(crop).write_to(&mut bytes,image::ImageFormat::Png).map_err(|e|e.to_string())?;
         let mut file=OpenOptions::new().write(true).create_new(true).open(dest).map_err(|e|format!("Cannot save PNG (choose a new filename): {e}"))?;
@@ -48,6 +62,13 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
     }).await.map_err(|e|e.to_string())?
 }
 #[cfg(test)] mod tests {use super::*;
+#[test] fn black_frame_detection(){
+    let mut frame=image::RgbaImage::from_pixel(2,2,image::Rgba([0,0,0,255]));
+    assert!(is_black_frame(&frame));
+    frame.put_pixel(1,1,image::Rgba([0,0,1,255]));
+    assert!(!is_black_frame(&frame));
+    assert!(!is_black_frame(&image::RgbaImage::new(0,0)));
+}
 #[test] fn client_crop(){assert_eq!(crop_rect(8,31,393,852,409,891).unwrap(),(8,31,393,852));}
 #[test] fn reject_outside(){assert!(crop_rect(-1,0,10,10,20,20).is_err());assert!(crop_rect(0,12,10,10,20,20).is_err());}
 #[test] fn reject_empty(){assert!(crop_rect(0,0,0,10,20,20).is_err());}

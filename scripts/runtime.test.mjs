@@ -273,6 +273,22 @@ try {
       throw error;
     }
     console.log('PASS: Screenshot UI, native Save As and fixture pixel content');
+    for(let i=1;i<=3;i++) {
+      const path=join(captureDir,`repeat-mobile-${i}.png`);
+      await main.evaluate(`window.__TAURI_INTERNALS__.invoke('capture_preview_png',${JSON.stringify({device:'Mobile',path})})`);
+      try {dialog('pixel',path);} catch(error) {
+        const {cpSync,mkdirSync,mkdtempSync}=await import('node:fs');
+        const {homedir}=await import('node:os');
+        const root=join(homedir(),'Project-Backups','RV-Capture-Diagnostics');
+        mkdirSync(root,{recursive:true});
+        const output=mkdtempSync(join(root,'Phase05.3.3-'));
+        cpSync(captureDir,output,{recursive:true});
+        console.error('Screenshot diagnostics saved: '+output);
+        throw error;
+      }
+    }
+    console.log('PASS: Three repeated native Mobile screenshots with pixel validation');
+
     await click('Screenshot');dialog('cancel');
     await until('Cancel restores button',()=>main.evaluate(`[...document.querySelectorAll('button')].some(b=>b.textContent==='Screenshot'&&!b.disabled)`));
     assert.equal(await main.evaluate(`document.querySelector('.capture-info')?.textContent||''`),'');
