@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 const win = process.platform === 'win32';
 const steps = [
+ ['URL normalization',process.execPath,['--test','scripts/url.test.mjs']],
  ['Frontend build', win ? 'npm.cmd' : 'npm', ['run','build']],
  ['Rust unit tests','cargo',['test','--manifest-path','src-tauri/Cargo.toml']],
  ['Native build','cargo',['build','--manifest-path','src-tauri/Cargo.toml']],
