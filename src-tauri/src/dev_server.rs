@@ -43,7 +43,8 @@ fn start(root: &Path) -> Result<Running, String> {
     Err("Vite startup timed out. Check the project in Terminal.".into())
 }
 #[tauri::command]
-pub async fn start_dev_server(app: tauri::AppHandle, folder: String) -> Result<String,String> {
+pub async fn start_dev_server(app: tauri::AppHandle, window: tauri::WebviewWindow, folder: String) -> Result<String,String> {
+    require_main(window.label())?;
     use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ServerState>();
@@ -56,7 +57,8 @@ pub async fn start_dev_server(app: tauri::AppHandle, folder: String) -> Result<S
     }).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub async fn stop_dev_server(app: tauri::AppHandle) -> Result<(),String> {
+pub async fn stop_dev_server(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(),String> {
+    require_main(window.label())?;
     tauri::async_runtime::spawn_blocking(move || stop(&app)).await.map_err(|e| e.to_string())?
 }
 pub fn stop(app: &tauri::AppHandle) -> Result<(),String> {
@@ -66,7 +68,8 @@ pub fn stop(app: &tauri::AppHandle) -> Result<(),String> {
     *slot = None; Ok(())
 }
 #[tauri::command]
-pub fn dev_server_status(state: tauri::State<'_,ServerState>) -> Result<bool,String> {
+pub fn dev_server_status(state: tauri::State<'_,ServerState>, window: tauri::WebviewWindow) -> Result<bool,String> {
+    require_main(window.label())?;
     let mut slot = state.0.try_lock().map_err(|_| "Server busy".to_string())?;
     if let Some(r) = slot.as_mut() { if r.child.try_wait().map_err(|e| e.to_string())?.is_none() { return Ok(true); } }
     *slot = None; Ok(false)
@@ -87,5 +90,21 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         drop(stream); drop(r);
         assert!(TcpStream::connect_timeout(&addr,Duration::from_millis(500)).is_err());
+    }
+}
+
+
+fn require_main(label: &str) -> Result<(), String> {
+    if label == "main" { Ok(()) } else { Err("Only the main window can manage the development server.".into()) }
+}
+#[cfg(test)]
+mod permission_tests {
+    use super::require_main;
+    #[test]
+    fn main_window_only() {
+        assert!(require_main("main").is_ok());
+        for label in ["preview-mobile", "preview-tablet", "preview-desktop", "", "main-other"] {
+            assert!(require_main(label).is_err(), "Unexpected permission for {label}");
+        }
     }
 }
