@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 mod local_probe;
+mod refresh;
 
 fn validate(url: &str, width: u32, height: u32, device: &str) -> Result<tauri::Url, String> {
     let parsed = url.parse::<tauri::Url>().map_err(|_| "Invalid URL".to_string())?;
@@ -73,7 +74,7 @@ async fn open_native_preview(app: tauri::AppHandle, window: WebviewWindow, url: 
 }
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![open_native_preview, local_probe::check_local_server])
+        .invoke_handler(tauri::generate_handler![open_native_preview, local_probe::check_local_server, refresh::refresh_native_previews])
         .run(tauri::generate_context!()).expect("RV Preview Studio failed to start");
 }
 #[cfg(test)]
