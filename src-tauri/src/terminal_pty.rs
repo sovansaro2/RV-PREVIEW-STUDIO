@@ -4,12 +4,16 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
 use std::io::{Read, Write};
 
-pub(crate) fn open_terminal(rows: u16, cols: u16) -> Result<PtyPair, String> {
+fn validated_size(rows: u16, cols: u16) -> Result<PtySize, String> {
     if !(1..=500).contains(&rows) || !(1..=500).contains(&cols) {
         return Err("Terminal dimensions must be between 1 and 500.".into());
     }
+    Ok(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+}
+
+pub(crate) fn open_terminal(rows: u16, cols: u16) -> Result<PtyPair, String> {
     native_pty_system()
-        .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+        .openpty(validated_size(rows, cols)?)
         .map_err(|err| format!("Could not open native terminal: {err}"))
 }
 
@@ -35,6 +39,15 @@ impl TerminalSession {
     pub(crate) fn write_input(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.writer.write_all(bytes).and_then(|_| self.writer.flush())
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
+        self.master.resize(validated_size(rows, cols)?)
+            .map_err(|e| format!("Could not resize terminal: {e}"))
+    }
+
+    pub(crate) fn size(&self) -> Result<PtySize, String> {
+        self.master.get_size().map_err(|e| e.to_string())
     }
 
     pub(crate) fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>, String> {
@@ -68,6 +81,23 @@ mod tests {
         let size = pair.master.get_size().expect("PTY dimensions");
         assert_eq!((size.rows, size.cols), (24, 80));
         drop(pair);
+    }
+
+    #[test]
+    fn native_pty_resizes() {
+        let pair = open_terminal(24, 80).expect("native PTY allocation");
+        for (rows, cols) in [(40, 120), (12, 60), (24, 80)] {
+            pair.master.resize(validated_size(rows, cols).unwrap()).expect("native resize");
+            let size = pair.master.get_size().expect("PTY dimensions after resize");
+            assert_eq!((size.rows, size.cols), (rows, cols));
+        }
+    }
+
+    #[test]
+    fn resize_dimensions_rejected() {
+        for (rows, cols) in [(0, 80), (24, 0), (501, 80), (24, 501)] {
+            assert!(validated_size(rows, cols).is_err());
+        }
     }
 
     #[test]
@@ -135,6 +165,13 @@ mod tests {
                 }
                 assert!(output.len() <= 256 * 1024, "unexpected excessive output");
             }
+            session.resize(32, 100).expect("live session resize");
+            let size = session.size().expect("live session dimensions");
+            assert_eq!((size.rows, size.cols), (32, 100));
+            assert!(session.resize(0, 100).is_err());
+            let size = session.size().expect("dimensions after invalid resize");
+            assert_eq!((size.rows, size.cols), (32, 100));
+            assert!(session.try_wait().expect("shell status after resize").is_none());
             session.write_input(b"exit 0\r").expect("shell exit input");
         }
         #[cfg(not(windows))]
