@@ -132,10 +132,54 @@ try {
   }
   async function portClosed(address){const port=Number(new URL(address).port);return new Promise(resolve=>{const sock=createConnection({host:'127.0.0.1',port});sock.once('connect',()=>{sock.destroy();resolve(false)});sock.once('error',e=>{sock.destroy();resolve(e.code==='ECONNREFUSED')});sock.setTimeout(1000,()=>{sock.destroy();resolve(false)});});}
   async function serverStop(address){await serverButton('Stop');await until('Stop UI',()=>main.evaluate(`document.querySelector('.project-bar [role="status"]')?.textContent==='Server stopped'&&[...document.querySelectorAll('.project-bar button')].some(b=>b.textContent==='Start'&&!b.disabled)`));await until('Server port closed',()=>portClosed(address));assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);}
+  // Failure cases use only the isolated test fixture, never a real project.
+  const packagePath=join(projectFixture,'package.json');
+  const packageBytes=readFileSync(packagePath);
+  rmSync(packagePath);
+  try {
+    await serverButton('Start');
+    await until('Missing package error and recovery controls',()=>main.evaluate(`document.querySelector('[role="alert"]')?.textContent.includes('package.json')&&[...document.querySelectorAll('.project-bar button')].some(b=>b.textContent==='Start'&&!b.disabled)`));
+    assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);
+  } finally {writeFileSync(packagePath,packageBytes);}
+  const missingVite=mkdtempSync(join(tmpdir(),'rv-no-vite-'));
+  try {
+    writeFileSync(join(missingVite,'package.json'),'{}');
+    await assert.rejects(main.evaluate(`window.__TAURI_INTERNALS__.invoke('start_dev_server',{folder:${JSON.stringify(missingVite)}})`),/Vite is not installed/);
+    assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);
+  } finally {rmSync(missingVite,{recursive:true,force:true});}
+  console.log('PASS: Missing package UI recovery and missing Vite backend rejection');
+  // Controlled fixture-only startup failure, followed by repair.
+  const configPath=join(projectFixture,'vite.config.mjs');
+  writeFileSync(configPath,'throw new Error("RV intentional startup failure");');
+  try {
+    await serverButton('Start');
+    await until('Vite startup failure visible',()=>main.evaluate(`document.querySelector('[role="alert"]')?.textContent.includes('Vite exited')&&[...document.querySelectorAll('.project-bar button')].some(b=>b.textContent==='Start'&&!b.disabled)`),40000);
+    assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);
+  } finally {rmSync(configPath,{force:true});}
+  console.log('PASS: Vite startup failure leaves Start available');
+
   const firstAddress=await serverStart();
+  await assert.rejects(main.evaluate(`window.__TAURI_INTERNALS__.invoke('start_dev_server',{folder:${JSON.stringify(projectFixture)}})`),/Stop the current server first/);
+  assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),true);
+  assert((await fetch(firstAddress,{signal:AbortSignal.timeout(5000)})).ok,'Duplicate start disrupted running server');
+  console.log('PASS: Duplicate server start rejected without disrupting active server');
+
   console.log('PASS: Start server through UI, automatic URL and actual web preview rendering');
   await serverStop(firstAddress);
   const secondAddress=await serverStart();await serverStop(secondAddress);
+  // Test an unexpected exit via a private route in a temporary fixture config.
+  const exitRoute='/__rv_exit_'+Date.now();
+  writeFileSync(configPath,`export default {plugins:[{name:'rv-test-exit',configureServer(server){server.middlewares.use(${JSON.stringify(exitRoute)},(req,res)=>{res.end('fixture exit');setTimeout(()=>process.exit(23),100);});}}]};`);
+  try {
+    const exitAddress=await serverStart();
+    assert.equal(await (await fetch(exitAddress+exitRoute,{signal:AbortSignal.timeout(5000)})).text(),'fixture exit');
+    await until('Unexpected exit closes port',()=>portClosed(exitAddress));
+    await until('Unexpected exit UI',()=>main.evaluate(`document.querySelector('.project-bar [role="status"]')?.textContent==='Server exited'&&[...document.querySelectorAll('.project-bar button')].some(b=>b.textContent==='Start'&&!b.disabled)`));
+    assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);
+  } finally {rmSync(configPath,{force:true});}
+  const recoveredAddress=await serverStart();await serverStop(recoveredAddress);
+  console.log('PASS: Unexpected Vite exit detected and UI restart succeeds');
+
   await main.evaluate(`window.confirm=window.__rvOriginalConfirm;delete window.__rvOriginalConfirm;true`);
   serverMain=null;
   console.log('PASS: Stop and restart server through UI, closed listening ports and backend status');
