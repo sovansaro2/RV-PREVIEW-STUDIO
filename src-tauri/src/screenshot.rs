@@ -10,6 +10,16 @@ fn crop_rect(x:i64,y:i64,w:u32,h:u32,iw:u32,ih:u32)->Result<(u32,u32,u32,u32),St
 fn is_black_frame(frame:&image::RgbaImage)->bool {
     !frame.is_empty() && frame.pixels().all(|p| p[0]==0 && p[1]==0 && p[2]==0)
 }
+// The same bounded retry policy is used by production capture and deterministic tests.
+fn capture_with_retry<F, W>(mut capture:F, mut wait:W)->Result<image::RgbaImage,String>
+where F:FnMut()->Result<image::RgbaImage,String>, W:FnMut() {
+    for attempt in 0..3 {
+        let frame=capture()?;
+        if !is_black_frame(&frame) || attempt==2 {return Ok(frame);}
+        wait();
+    }
+    unreachable!("bounded capture loop always returns")
+}
 #[tauri::command]
 pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, device:String, path:String)->Result<String,String>{
     if window.label()!="main" {return Err("Only the main window can capture previews.".into());}
@@ -31,8 +41,7 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
         if target.is_minimized().map_err(|e|e.to_string())? {return Err("Restore the preview first.".into());}
         let tx=target.x().map_err(|e|e.to_string())?;
         let ty=target.y().map_err(|e|e.to_string())?;
-        let mut crop = None;
-        for attempt in 0..3 {
+        let crop=capture_with_retry(|| {
         let image=target.capture_image().map_err(|e|format!("Capture failed: {e}"))?;
         #[cfg(target_os="windows")]
         let (x,y)=(pos.x as i64-tx as i64,pos.y as i64-ty as i64);
@@ -47,12 +56,8 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
         let _=(tx,ty);
         let (x,y,w,h)=crop_rect(x,y,size.width,size.height,image.width(),image.height())?;
         let frame=image::imageops::crop_imm(&image,x,y,w,h).to_image();
-        let retry=is_black_frame(&frame) && attempt<2;
-        crop=Some(frame);
-        if !retry {break;}
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-        let crop=crop.ok_or("No capture frame available.")?;
+        Ok(frame)
+        }, || std::thread::sleep(std::time::Duration::from_millis(150)))?;
         let (w,h)=crop.dimensions();
         let mut bytes=std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(crop).write_to(&mut bytes,image::ImageFormat::Png).map_err(|e|e.to_string())?;
@@ -68,6 +73,26 @@ pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, dev
     frame.put_pixel(1,1,image::Rgba([0,0,1,255]));
     assert!(!is_black_frame(&frame));
     assert!(!is_black_frame(&image::RgbaImage::new(0,0)));
+}
+#[test] fn retry_recovers_black_frame(){
+    let mut calls=0; let mut waits=0;
+    let frame=capture_with_retry(|| {calls+=1; Ok(image::RgbaImage::from_pixel(2,2,image::Rgba(if calls==1 {[0,0,0,255]} else {[36,104,172,255]})))}, || waits+=1).unwrap();
+    assert_eq!((calls,waits),(2,1)); assert!(!is_black_frame(&frame));
+}
+#[test] fn retry_preserves_black_page(){
+    let mut calls=0; let mut waits=0;
+    let frame=capture_with_retry(|| {calls+=1; Ok(image::RgbaImage::from_pixel(2,2,image::Rgba([0,0,0,255])))}, || waits+=1).unwrap();
+    assert_eq!((calls,waits),(3,2)); assert!(is_black_frame(&frame));
+}
+#[test] fn retry_skips_healthy_frame(){
+    let mut calls=0; let mut waits=0;
+    let frame=capture_with_retry(|| {calls+=1; Ok(image::RgbaImage::from_pixel(2,2,image::Rgba([36,104,172,255])))}, || waits+=1).unwrap();
+    assert_eq!((calls,waits),(1,0)); assert!(!is_black_frame(&frame));
+}
+#[test] fn retry_propagates_capture_error(){
+    let mut calls=0; let mut waits=0;
+    let result=capture_with_retry(|| {calls+=1; Err("capture unavailable".into())}, || waits+=1);
+    assert_eq!((calls,waits),(1,0)); assert_eq!(result.unwrap_err(),"capture unavailable");
 }
 #[test] fn client_crop(){assert_eq!(crop_rect(8,31,393,852,409,891).unwrap(),(8,31,393,852));}
 #[test] fn reject_outside(){assert!(crop_rect(-1,0,10,10,20,20).is_err());assert!(crop_rect(0,12,10,10,20,20).is_err());}
