@@ -9,3 +9,16 @@ nav{gap:5px;padding:4px 6px;border:1px solid var(--line);border-radius:10px;back
 .recent-panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px;max-height:28vh;overflow:auto;flex-shrink:0;font-size:12px}.recent-head,.recent-row,.project-bar{display:flex;align-items:center;gap:6px}.recent-head{justify-content:space-between;margin-bottom:6px}.recent-row{margin-top:5px}.recent-row button[aria-pressed=true]{color:#e2c58a;border-color:#a58c5244}.project-bar{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:6px 9px;min-width:0;font-size:12px;flex-wrap:wrap;flex-shrink:0}.project-bar>span:first-child{min-width:100px}.project-bar [role=status]{color:var(--accent);overflow-wrap:anywhere}.capture-info,.error{font-size:12px;overflow-wrap:anywhere;flex-shrink:0}.capture-info{color:var(--muted)}
 @media(max-width:900px){.app{padding:10px;gap:6px}.brand{gap:6px}.brand strong{font-size:15px}nav{justify-content:flex-start}.address button,nav button,nav select{padding:6px 8px}.workspace.split{grid-template-columns:minmax(0,1fr) minmax(0,1.7fr)}}
 @media(prefers-reduced-motion:reduce){button,select{transition:none}}
+
+/* Phase 05.1.1: final UI polish; keep workspace geometry and soft-glass palette. */
+nav button,nav select{height:30px;line-height:16px;white-space:nowrap}
+nav select[aria-label="Device preset"]{width:202px;max-width:100%;text-overflow:ellipsis}
+nav button[aria-pressed]{min-width:46px}
+nav button[aria-label="Rotate viewport"]{min-width:30px}
+.address button[title^="Open native preview"]{min-width:108px}
+nav button.active{background:#315f67!important;border-color:#79b5af!important;color:#f0fffc;box-shadow:inset 0 -2px 0 #9bd3cb}
+nav button[aria-pressed="true"]:not(.active){background:#315f67;border-color:#79b5af;color:#f0fffc}
+footer{color:#b9cbd7}.foot-right{color:#a7bac8}.device-label span{color:#aabcc9}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #b0e5dc;outline-offset:1px}
+button:not(:disabled):active{filter:brightness(.94)}
+@media(max-width:900px){nav select[aria-label="Device preset"]{width:202px}.address button[title^="Open native preview"]{min-width:108px}}
