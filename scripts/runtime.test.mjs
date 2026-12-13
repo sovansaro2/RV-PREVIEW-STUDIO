@@ -11,7 +11,7 @@ import { resolve } from 'node:path';
 // Windows WebView2 integration test. No external sites or persistent debug settings.
 if (process.platform !== 'win32') { console.error('Runtime test currently supports Windows only.'); process.exit(2); }
 const children = [], sockets = new Set();
-let server, app, requests = 0;
+let server, app, profile, historyBackup, historyMain, requests = 0;
 async function until(label, fn, ms = 20000) {
   const end = Date.now() + ms; let last;
   while (Date.now() < end) {
@@ -53,12 +53,52 @@ try {
   const port=await listen(server); const fixture=`http://127.0.0.1:${port}/fixture`;
   launch(process.execPath,[resolve('node_modules/vite/bin/vite.js'),'--host','127.0.0.1','--port','1420','--strictPort']);
   await until('Vite',async()=> (await fetch('http://127.0.0.1:1420',{signal:AbortSignal.timeout(1000)})).ok);
-  app=launch(exe,[],{env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-port=${debug} --remote-debugging-address=127.0.0.1`}});
+  profile=mkdtempSync(join(tmpdir(),'rv-webview-test-'));
+  app=launch(exe,[],{env:{...process.env,WEBVIEW2_USER_DATA_FOLDER:profile,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-port=${debug} --remote-debugging-address=127.0.0.1`}});
   const targets=()=>json(`http://127.0.0.1:${debug}/json/list`);
   const mainTarget=await until('Main WebView',async()=> (await targets()).find(t=>t.type==='page'&&t.url.startsWith('http://127.0.0.1:1420')));
   const main=await connect(mainTarget);
   await until('Main UI',()=>main.evaluate(`!!document.querySelector('input[aria-label="Project URL"]')`));
   console.log('PASS: Automatic launch and main UI');
+  // Real React UI with controlled history fixture; native folder dialog is not exercised.
+  const historyKey='rv-preview-studio.recent.v1';
+  const pathA='C:\\RV-Test\\Project Alpha', pathB='C:\\RV-Test\\Project Beta';
+  historyMain=main;
+  historyBackup=await main.evaluate(`localStorage.getItem(${JSON.stringify(historyKey)})`);
+  await main.evaluate(`localStorage.setItem(${JSON.stringify(historyKey)},${JSON.stringify(JSON.stringify([{path:pathA,pinned:false,used:2},{path:pathB,pinned:false,used:1}]))});true`);
+  await main.evaluate(`setTimeout(()=>location.reload(),50);true`);
+  await sleep(1000);
+  await until('Reloaded main UI',()=>main.evaluate(`!!document.querySelector('button.history-toggle')`));
+  async function historyClick(selector){await main.evaluate(`(()=>{const b=document.querySelector(${JSON.stringify(selector)});if(!b||b.disabled)throw Error('History control unavailable: '+${JSON.stringify(selector)});b.click();return true})()`);}
+  async function historyText(text){await main.evaluate(`(()=>{const b=[...document.querySelectorAll('.recent-panel button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b||b.disabled)throw Error('History button unavailable');b.click();return true})()`);}
+  async function historyState(){return main.evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(historyKey)})||'[]')`);}
+  await historyClick('button.history-toggle');
+  await until('Seed history visible',()=>main.evaluate(`document.querySelectorAll('.recent-row').length===2`));
+  await historyClick('button[aria-label="Pin Project Beta"]');
+  await until('Pin persisted',async()=>{const h=await historyState();return h[0]?.path===pathB&&h[0]?.pinned===true});
+  assert.equal(await main.evaluate(`document.querySelector('.recent-row button').textContent.trim()`),'Project Beta');
+  await main.evaluate(`setTimeout(()=>location.reload(),50);true`);await sleep(1000);
+  await until('Reloaded history UI',()=>main.evaluate(`!!document.querySelector('button.history-toggle')&&!document.querySelector('.recent-panel')`));
+  await historyClick('button.history-toggle');
+  await until('Pin survives reload',()=>main.evaluate(`!!document.querySelector('button[aria-label="Unpin Project Beta"][aria-pressed="true"]')`));
+  console.log('PASS: Recent Projects pin order and persistence after page reload');
+  await historyClick('button[aria-label="Unpin Project Beta"]');
+  await until('Unpin persisted',async()=>{const h=await historyState();return h.find(x=>x.path===pathB)?.pinned===false});
+  await historyText('Project Beta');
+  await until('Reopen selected project',()=>main.evaluate(`document.querySelector('.project-bar span')?.textContent==='Project Beta'&&!document.querySelector('.recent-panel')`));
+  await until('Reopen updates history',async()=> (await historyState())[0]?.path===pathB);
+  assert.equal(await main.evaluate(`document.querySelector('.project-bar [role="status"]').textContent`),'');
+  await historyClick('button.history-toggle');
+  await historyClick('button[aria-label="Remove Project Alpha"]');
+  await until('Remove persisted',async()=>{const h=await historyState();return h.length===1&&h[0].path===pathB});
+  assert.equal(await main.evaluate(`document.querySelectorAll('.recent-row').length`),1);
+  console.log('PASS: Recent Projects reopen, unpin and remove through UI');
+  // Restore the original storage even if the WebView ignored the temporary profile setting.
+  await main.evaluate(`(()=>{const v=${JSON.stringify(historyBackup)};if(v===null)localStorage.removeItem(${JSON.stringify(historyKey)});else localStorage.setItem(${JSON.stringify(historyKey)},v);return true})()`);
+  historyMain=null;
+  await main.evaluate(`setTimeout(()=>location.reload(),50);true`);await sleep(1000);
+  await until('Clean main UI',()=>main.evaluate(`!!document.querySelector('input[aria-label="Project URL"]')&&!document.querySelector('.project-bar')`));
+
   await main.evaluate(`(()=>{const e=document.querySelector('input[aria-label="Project URL"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(fixture)});e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
   async function click(text){await main.evaluate(`(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b||b.disabled)throw Error('Button unavailable');b.click();return true})()`);}
   async function idle(){await until('UI idle',()=>main.evaluate(`!document.querySelector('input[aria-label="Project URL"]').disabled`)); const error=await main.evaluate(`document.querySelector('[role="alert"]')?.textContent||''`);assert(!error,error);}
@@ -85,4 +125,4 @@ try {
   } finally {rmSync(captureDir,{recursive:true,force:true});}
   console.log('ALL WINDOWS RUNTIME TESTS PASSED');
 } catch(e){console.error('RUNTIME FAIL:',e.message);process.exitCode=1;}
-finally {for(const ws of sockets)ws.close();for(const p of children.reverse()){if(p.pid&&p.exitCode===null){spawnSync('taskkill.exe',['/PID',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:10000});}}if(server){server.closeAllConnections();server.close();}}
+finally {if(historyMain){try{await historyMain.evaluate(`(()=>{const v=${JSON.stringify(historyBackup)};if(v===null)localStorage.removeItem('rv-preview-studio.recent.v1');else localStorage.setItem('rv-preview-studio.recent.v1',v);return true})()`);}catch(e){console.error('History restore failed:',e.message);process.exitCode=1;}}for(const ws of sockets)ws.close();for(const p of children.reverse()){if(p.pid&&p.exitCode===null){spawnSync('taskkill.exe',['/PID',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:10000});}}if(server){server.closeAllConnections();server.close();}if(profile){try{rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:300});}catch(e){console.error("Temporary test profile cleanup failed:",e.message);process.exitCode=1;}}}
