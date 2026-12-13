@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+// Windows WebView2 integration test. No external sites or persistent debug settings.
+if (process.platform !== 'win32') { console.error('Runtime test currently supports Windows only.'); process.exit(2); }
+const children = [], sockets = new Set();
+let server, app, requests = 0;
+async function until(label, fn, ms = 20000) {
+  const end = Date.now() + ms; let last;
+  while (Date.now() < end) {
+    try { const v = await fn(); if (v) return v; } catch(e) { last = e; }
+    await sleep(250);
+  }
+  throw new Error(`${label} timed out${last ? ': '+last.message : ''}`);
+}
+async function listen(s, port=0) { s.listen(port,'127.0.0.1'); await once(s,'listening'); return s.address().port; }
+async function freePort(port=0) { const s=createServer(); const p=await listen(s,port); await new Promise(r=>s.close(r)); return p; }
+function launch(cmd,args,opts={}) {
+  const p=spawn(cmd,args,{stdio:'inherit',...opts}); children.push(p);
+  p.on('error',e=>console.error('Launch error:',e.message)); return p;
+}
+async function json(url) { const r=await fetch(url,{signal:AbortSignal.timeout(1500)}); if(!r.ok) throw Error(`HTTP ${r.status}`); return r.json(); }
+async function connect(target) {
+  const ws=new WebSocket(target.webSocketDebuggerUrl); sockets.add(ws);
+  await new Promise((ok,no)=>{const t=setTimeout(()=>no(Error('CDP connect timeout')),3000); ws.addEventListener('open',()=>{clearTimeout(t);ok()},{once:true});ws.addEventListener('error',()=>{clearTimeout(t);no(Error('CDP connection failed'))},{once:true});});
+  let id=0;
+  async function evaluate(expression) {
+    const n=++id;
+    return new Promise((ok,no)=>{ const finish=()=>{clearTimeout(timer);ws.removeEventListener('message',receive)}; const receive=e=>{const m=JSON.parse(e.data);if(m.id!==n)return;finish();if(m.error||m.result?.exceptionDetails)no(Error(JSON.stringify(m.error||m.result.exceptionDetails)));else ok(m.result.result.value);}; const timer=setTimeout(()=>{finish();no(Error('CDP evaluate timeout'))},4000);ws.addEventListener('message',receive);ws.send(JSON.stringify({id:n,method:'Runtime.evaluate',params:{expression,returnByValue:true,awaitPromise:true}})); });
+  }
+  return { evaluate, close(){ws.close();sockets.delete(ws)} };
+}
+function nativeWindows(pid) {
+  const r=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',resolve('scripts/window-probe.ps1'),String(pid)],{encoding:'utf8',timeout:12000,windowsHide:true});
+  if(r.status!==0)throw Error(r.stderr||r.error?.message||'Window probe failed');
+  return JSON.parse(r.stdout.trim());
+}
+try {
+  const existing=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"if(Get-Process -Name 'rv-preview-studio' -ErrorAction SilentlyContinue){exit 1}"],{windowsHide:true});
+  assert.equal(existing.status,0,'Close RV Preview Studio before testing');
+  await freePort(1420);
+  const debug=await freePort();
+  const exe=resolve('src-tauri/target/debug/rv-preview-studio.exe');
+  assert(existsSync(exe),'Native executable missing; run test:all first');
+  server=createServer((req,res)=>{ const id=++requests; res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>RV Runtime Fixture</title><body data-load="${id}">RV RUNTIME FIXTURE</body>`); });
+  const port=await listen(server); const fixture=`http://127.0.0.1:${port}/fixture`;
+  launch(process.execPath,[resolve('node_modules/vite/bin/vite.js'),'--host','127.0.0.1','--port','1420','--strictPort']);
+  await until('Vite',async()=> (await fetch('http://127.0.0.1:1420',{signal:AbortSignal.timeout(1000)})).ok);
+  app=launch(exe,[],{env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-port=${debug} --remote-debugging-address=127.0.0.1`}});
+  const targets=()=>json(`http://127.0.0.1:${debug}/json/list`);
+  const mainTarget=await until('Main WebView',async()=> (await targets()).find(t=>t.type==='page'&&t.url.startsWith('http://127.0.0.1:1420')));
+  const main=await connect(mainTarget);
+  await until('Main UI',()=>main.evaluate(`!!document.querySelector('input[aria-label="Project URL"]')`));
+  console.log('PASS: Automatic launch and main UI');
+  await main.evaluate(`(()=>{const e=document.querySelector('input[aria-label="Project URL"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(fixture)});e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
+  async function click(text){await main.evaluate(`(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b||b.disabled)throw Error('Button unavailable');b.click();return true})()`);}
+  async function idle(){await until('UI idle',()=>main.evaluate(`!document.querySelector('input[aria-label="Project URL"]').disabled`)); const error=await main.evaluate(`document.querySelector('[role="alert"]')?.textContent||''`);assert(!error,error);}
+  async function pages(count){return until('Fixture targets',async()=>{const t=(await targets()).filter(t=>t.type==='page'&&t.url===fixture);return t.length===count?t:null;});}
+  async function measure(t){ const c=await connect(t);try{return await until('Fixture render',()=>c.evaluate(`document.body?.dataset.load ? {w:innerWidth,h:innerHeight,load:Number(document.body.dataset.load),text:document.body.textContent}:null`));}finally{c.close();} }
+  async function policy(device,locked){const w=await until(device+' native window',()=>nativeWindows(app.pid).find(w=>w.title.includes(' - '+device+' (')));assert.equal(w.resizable,!locked,device+' resize style');assert.equal(w.maximizable,!locked,device+' maximize style');return w;}
+  async function viewport(t,w,h){const p=await measure(t);console.log(`Measured CSS viewport: ${p.w}x${p.h}; expected ${w}x${h}`);assert(Math.abs(p.w-w)<=3&&Math.abs(p.h-h)<=3,'CSS viewport mismatch');assert.equal(p.text,'RV RUNTIME FIXTURE');return p;}
+  await click('Mobile');await click('Native Preview');await idle(); const [mobile]=await pages(1);await viewport(mobile,393,852);await policy('Mobile',true);console.log('PASS: Mobile rendering, CSS viewport and native resize/maximize styles');
+  await click('Tablet');await click('Native Preview');await idle();const tablet=(await pages(2)).find(t=>t.id!==mobile.id);await viewport(tablet,820,1180);await policy('Tablet',true);console.log('PASS: Tablet rendering, CSS viewport and native styles');
+  await click('Split');await click('Native Split');await idle();const split=await pages(3);const desktop=split.find(t=>t.id!==mobile.id&&t.id!==tablet.id);assert(desktop,'Desktop target missing');await viewport(desktop,1920,1080);await viewport(mobile,393,852);const l=await policy('Desktop',false),r=await policy('Mobile',true);assert(l.right<=r.left+2,'Split windows overlap');console.log('PASS: Native split positions and desktop resize style');
+  const before=new Map();for(const t of split)before.set(t.id,(await measure(t)).load);
+  await main.evaluate(`(()=>{const b=document.querySelector('button[title="Refresh all open previews"]');if(!b||b.disabled)throw Error('Refresh unavailable');b.click();return true})()`);await idle();
+  for(const t of split)await until('Reload '+t.id,async()=> (await measure(t)).load!==before.get(t.id));
+  console.log('PASS: All three native pages actually reloaded');
+  console.log('ALL WINDOWS RUNTIME TESTS PASSED');
+} catch(e){console.error('RUNTIME FAIL:',e.message);process.exitCode=1;}
+finally {for(const ws of sockets)ws.close();for(const p of children.reverse()){if(p.pid&&p.exitCode===null){spawnSync('taskkill.exe',['/PID',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:10000});}}if(server){server.closeAllConnections();server.close();}}
