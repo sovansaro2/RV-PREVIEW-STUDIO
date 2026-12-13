@@ -1,0 +1,54 @@
+use std::{fs::OpenOptions, io::Write, path::Path};
+use tauri::{Manager, WebviewWindow};
+
+fn crop_rect(x:i64,y:i64,w:u32,h:u32,iw:u32,ih:u32)->Result<(u32,u32,u32,u32),String>{
+    if x<0 || y<0 || w==0 || h==0 || x+w as i64>iw as i64 || y+h as i64>ih as i64 {return Err("Capture geometry does not match the preview. Restore the window and retry.".into());}
+    Ok((x as u32,y as u32,w,h))
+}
+#[tauri::command]
+pub async fn capture_preview_png(app:tauri::AppHandle, window:WebviewWindow, device:String, path:String)->Result<String,String>{
+    if window.label()!="main" {return Err("Only the main window can capture previews.".into());}
+    let label=match device.as_str(){"Mobile"=>"preview-mobile","Tablet"=>"preview-tablet","Desktop"=>"preview-desktop",_=>return Err("Unknown device".into())};
+    let preview=app.get_webview_window(label).ok_or("Open the selected Native Preview first.")?;
+    if preview.is_minimized().map_err(|e|e.to_string())? {return Err("Restore the preview before capturing.".into());}
+    if !preview.is_visible().map_err(|e|e.to_string())? {return Err("Preview is not visible.".into());}
+    let title=preview.title().map_err(|e|e.to_string())?;
+    let pos=preview.inner_position().map_err(|e|e.to_string())?;
+    let size=preview.inner_size().map_err(|e|e.to_string())?;
+    let outer=preview.outer_position().map_err(|e|e.to_string())?;
+    let outer_size=preview.outer_size().map_err(|e|e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest=Path::new(&path);
+        if !dest.is_absolute() || !dest.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("png")){return Err("Choose an absolute PNG filename.".into());}
+        let mut matches=xcap::Window::all().map_err(|e|e.to_string())?.into_iter().filter(|w|w.pid().ok()==Some(std::process::id()) && w.title().ok().as_deref()==Some(title.as_str()));
+        let target=matches.next().ok_or("Native preview capture unavailable. On macOS check Screen Recording permission.")?;
+        if matches.next().is_some(){return Err("Preview window identity is ambiguous.".into());}
+        if target.is_minimized().map_err(|e|e.to_string())? {return Err("Restore the preview first.".into());}
+        let tx=target.x().map_err(|e|e.to_string())?;
+        let ty=target.y().map_err(|e|e.to_string())?;
+        let image=target.capture_image().map_err(|e|format!("Capture failed: {e}"))?;
+        #[cfg(target_os="windows")]
+        let (x,y)=(pos.x as i64-tx as i64,pos.y as i64-ty as i64);
+        #[cfg(not(target_os="windows"))]
+        let (x,y)={
+            if image.width().abs_diff(outer_size.width)>2 || image.height().abs_diff(outer_size.height)>2 {return Err("Capture scale differs from native window geometry; screenshot not saved.".into());}
+            (pos.x as i64-outer.x as i64,pos.y as i64-outer.y as i64)
+        };
+        #[cfg(target_os="windows")]
+        { let _=(outer,outer_size); if image.width()!=target.width().map_err(|e|e.to_string())? || image.height()!=target.height().map_err(|e|e.to_string())? {return Err("Capture scale differs from window bounds.".into());} }
+        #[cfg(not(target_os="windows"))]
+        let _=(tx,ty);
+        let (x,y,w,h)=crop_rect(x,y,size.width,size.height,image.width(),image.height())?;
+        let crop=image::imageops::crop_imm(&image,x,y,w,h).to_image();
+        let mut bytes=std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(crop).write_to(&mut bytes,image::ImageFormat::Png).map_err(|e|e.to_string())?;
+        let mut file=OpenOptions::new().write(true).create_new(true).open(dest).map_err(|e|format!("Cannot save PNG (choose a new filename): {e}"))?;
+        if let Err(e)=file.write_all(bytes.get_ref()){drop(file);let _=std::fs::remove_file(dest);return Err(e.to_string());}
+        Ok(format!("PNG saved · {w} × {h} pixels"))
+    }).await.map_err(|e|e.to_string())?
+}
+#[cfg(test)] mod tests {use super::*;
+#[test] fn client_crop(){assert_eq!(crop_rect(8,31,393,852,409,891).unwrap(),(8,31,393,852));}
+#[test] fn reject_outside(){assert!(crop_rect(-1,0,10,10,20,20).is_err());assert!(crop_rect(0,12,10,10,20,20).is_err());}
+#[test] fn reject_empty(){assert!(crop_rect(0,0,0,10,20,20).is_err());}
+}

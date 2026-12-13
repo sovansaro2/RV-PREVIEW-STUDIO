@@ -3,7 +3,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { resolve } from 'node:path';
 
 // Windows WebView2 integration test. No external sites or persistent debug settings.
@@ -71,6 +73,16 @@ try {
   await main.evaluate(`(()=>{const b=document.querySelector('button[title="Refresh all open previews"]');if(!b||b.disabled)throw Error('Refresh unavailable');b.click();return true})()`);await idle();
   for(const t of split)await until('Reload '+t.id,async()=> (await measure(t)).load!==before.get(t.id));
   console.log('PASS: All three native pages actually reloaded');
+  const captureDir=mkdtempSync(join(tmpdir(),'rv-capture-'));
+  try {
+    for(const device of ['Mobile','Tablet','Desktop']) {
+      const path=join(captureDir,device+'.png');
+      const result=await main.evaluate(`window.__TAURI_INTERNALS__.invoke('capture_preview_png',${JSON.stringify({device,path})})`);
+      const png=readFileSync(path);assert(png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),'Invalid PNG signature');
+      const w=png.readUInt32BE(16),h=png.readUInt32BE(20);assert(w>0&&h>0);assert(result.includes(`${w} × ${h}`),'PNG dimensions mismatch');
+      console.log(`PASS: ${device} PNG capture ${w}x${h}`);
+    }
+  } finally {rmSync(captureDir,{recursive:true,force:true});}
   console.log('ALL WINDOWS RUNTIME TESTS PASSED');
 } catch(e){console.error('RUNTIME FAIL:',e.message);process.exitCode=1;}
 finally {for(const ws of sockets)ws.close();for(const p of children.reverse()){if(p.pid&&p.exitCode===null){spawnSync('taskkill.exe',['/PID',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:10000});}}if(server){server.closeAllConnections();server.close();}}

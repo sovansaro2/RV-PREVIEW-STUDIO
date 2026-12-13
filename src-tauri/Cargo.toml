@@ -7,3 +7,5 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+xcap = "=0.10.0"
+image = { version = "0.25", default-features = false, features = ["png"] }

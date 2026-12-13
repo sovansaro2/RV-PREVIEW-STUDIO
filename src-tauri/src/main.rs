@@ -2,6 +2,7 @@
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 mod local_probe;
 mod dev_server;
+mod screenshot;
 mod refresh;
 
 fn validate(url: &str, width: u32, height: u32, device: &str) -> Result<tauri::Url, String> {
@@ -94,7 +95,7 @@ fn open_preview(app: &tauri::AppHandle, window: &WebviewWindow, url: &str, width
 
 fn main() {
     tauri::Builder::default().plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![open_native_preview, open_native_split, local_probe::check_local_server, refresh::refresh_native_previews, dev_server::start_dev_server, dev_server::stop_dev_server, dev_server::dev_server_status])
+        .invoke_handler(tauri::generate_handler![open_native_preview, open_native_split, local_probe::check_local_server, refresh::refresh_native_previews, dev_server::start_dev_server, dev_server::stop_dev_server, dev_server::dev_server_status, screenshot::capture_preview_png])
         .manage(dev_server::ServerState::default()).build(tauri::generate_context!()).expect("RV Preview Studio failed to start").run(|app, event| { if matches!(event, tauri::RunEvent::Exit) { let _ = dev_server::stop(app); } });
 }
 #[cfg(test)]
