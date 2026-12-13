@@ -92,7 +92,7 @@ fn open_preview(app: &tauri::AppHandle, window: &WebviewWindow, url: &str, width
 }
 
 fn main() {
-    tauri::Builder::default()
+    tauri::Builder::default().plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![open_native_preview, open_native_split, local_probe::check_local_server, refresh::refresh_native_previews])
         .run(tauri::generate_context!()).expect("RV Preview Studio failed to start");
 }

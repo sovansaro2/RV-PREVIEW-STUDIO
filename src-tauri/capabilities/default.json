@@ -1,1 +1,11 @@
-{"identifier":"default","description":"Main local application window only","windows":["main"],"permissions":["core:default"]}
+{
+    "identifier":  "default",
+    "description":  "Main local application window only",
+    "windows":  [
+                    "main"
+                ],
+    "permissions":  [
+                        "core:default",
+                        "dialog:allow-open"
+                    ]
+}
