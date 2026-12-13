@@ -133,6 +133,17 @@ try {
   async function portClosed(address){const port=Number(new URL(address).port);return new Promise(resolve=>{const sock=createConnection({host:'127.0.0.1',port});sock.once('connect',()=>{sock.destroy();resolve(false)});sock.once('error',e=>{sock.destroy();resolve(e.code==='ECONNREFUSED')});sock.setTimeout(1000,()=>{sock.destroy();resolve(false)});});}
   async function serverStop(address){await serverButton('Stop');await until('Stop UI',()=>main.evaluate(`document.querySelector('.project-bar [role="status"]')?.textContent==='Server stopped'&&[...document.querySelectorAll('.project-bar button')].some(b=>b.textContent==='Start'&&!b.disabled)`));await until('Server port closed',()=>portClosed(address));assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);}
   // Failure cases use only the isolated test fixture, never a real project.
+  // Declining trust must leave the server stopped and the UI available.
+  await main.evaluate(`window.__rvDenied=0;window.__rvAllowConfirm=window.confirm;window.confirm=m=>{if(m!=='Start Vite in this trusted project? Its configuration and plugins may execute code.')throw Error('Unexpected prompt');window.__rvDenied++;return false};true`);
+  try {
+    await serverButton('Start');
+    assert.equal(await main.evaluate('window.__rvDenied'),1);
+    await sleep(500);
+    assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);
+    assert(await main.evaluate(`[...document.querySelectorAll('.project-bar button')].some(b=>b.textContent==='Start'&&!b.disabled)`));
+  } finally {await main.evaluate('window.confirm=window.__rvAllowConfirm;delete window.__rvAllowConfirm;delete window.__rvDenied;true');}
+  console.log('PASS: Declined project trust leaves server stopped');
+
   const packagePath=join(projectFixture,'package.json');
   const packageBytes=readFileSync(packagePath);
   rmSync(packagePath);
@@ -223,6 +234,32 @@ try {
   async function policy(device,locked){const w=await until(device+' native window',()=>nativeWindows(app.pid).find(w=>w.title.includes(' - '+device+' (')));assert.equal(w.resizable,!locked,device+' resize style');assert.equal(w.maximizable,!locked,device+' maximize style');return w;}
   async function viewport(t,w,h){const p=await measure(t);console.log(`Measured CSS viewport: ${p.w}x${p.h}; expected ${w}x${h}`);assert(Math.abs(p.w-w)<=3&&Math.abs(p.h-h)<=3,'CSS viewport mismatch');assert.equal(p.text,'RV RUNTIME FIXTURE');return p;}
   await click('Mobile');await click('Native Preview');await idle(); const [mobile]=await pages(1);await viewport(mobile,393,852);await policy('Mobile',true);console.log('PASS: Mobile rendering, CSS viewport and native resize/maximize styles');
+  // Use only the local fixture as the untrusted preview origin.
+  const restricted=await connect(mobile);
+  const command=(name,args={})=>main.evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(name)},${JSON.stringify(args)})`);
+  async function rejected(name,args={}) {
+    const result=await restricted.evaluate(`(async()=>{const bridge=window.__TAURI_INTERNALS__;if(typeof bridge?.invoke!=='function')return {kind:'unavailable'};try{await bridge.invoke(${JSON.stringify(name)},${JSON.stringify(args)});return {kind:'allowed'}}catch(e){return {kind:'rejected',reason:String(e)}}})()`);
+    assert(['unavailable','rejected'].includes(result?.kind),'Remote command unexpectedly succeeded: '+name);
+    console.log('Remote IPC '+name+': '+result.kind+(result.reason?' ('+result.reason+')':''));
+  }
+  try {
+    assert.equal(await command('dev_server_status'),false);
+    // Valid fixture arguments; no active server to mask an unauthorized start.
+    serverMain=main;
+    await rejected('start_dev_server',{folder:projectFixture});
+    assert.equal(await command('dev_server_status'),false,'Remote start changed server state');
+    const activeAddress=await command('start_dev_server',{folder:projectFixture});
+    assert((await fetch(activeAddress,{signal:AbortSignal.timeout(5000)})).ok);
+    await rejected('dev_server_status');
+    await rejected('stop_dev_server');
+    assert.equal(await command('dev_server_status'),true,'Remote stop changed server state');
+    assert((await fetch(activeAddress,{signal:AbortSignal.timeout(5000)})).ok);
+    await command('stop_dev_server');
+    await until('Security fixture port closed',()=>portClosed(activeAddress));
+    serverMain=null;
+  } finally {restricted.close();}
+  console.log('PASS: Native preview server IPC restricted; authorized main commands remain functional');
+
   await click('Tablet');await click('Native Preview');await idle();const tablet=(await pages(2)).find(t=>t.id!==mobile.id);await viewport(tablet,820,1180);await policy('Tablet',true);console.log('PASS: Tablet rendering, CSS viewport and native styles');
   await click('Split');await click('Native Split');await idle();const split=await pages(3);const desktop=split.find(t=>t.id!==mobile.id&&t.id!==tablet.id);assert(desktop,'Desktop target missing');await viewport(desktop,1920,1080);await viewport(mobile,393,852);const l=await policy('Desktop',false),r=await policy('Mobile',true);assert(l.right<=r.left+2,'Split windows overlap');console.log('PASS: Native split positions and desktop resize style');
   const before=new Map();for(const t of split)before.set(t.id,(await measure(t)).load);
