@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { createConnection } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolve } from 'node:path';
@@ -11,7 +12,7 @@ import { resolve } from 'node:path';
 // Windows WebView2 integration test. No external sites or persistent debug settings.
 if (process.platform !== 'win32') { console.error('Runtime test currently supports Windows only.'); process.exit(2); }
 const children = [], sockets = new Set();
-let server, app, profile, historyBackup, historyMain, requests = 0;
+let server, app, profile, historyBackup, historyMain, projectFixture, serverMain, requests = 0;
 async function until(label, fn, ms = 20000) {
   const end = Date.now() + ms; let last;
   while (Date.now() < end) {
@@ -93,6 +94,45 @@ try {
   await until('Remove persisted',async()=>{const h=await historyState();return h.length===1&&h[0].path===pathB});
   assert.equal(await main.evaluate(`document.querySelectorAll('.recent-row').length`),1);
   console.log('PASS: Recent Projects reopen, unpin and remove through UI');
+  // Isolated trusted Vite fixture; no package install or user project execution.
+  projectFixture=mkdtempSync(join(tmpdir(),'rv-vite-fixture-'));
+  const fixtureName=projectFixture.split(/[\\/]/).pop();
+  const token='rv-server-'+Date.now();
+  writeFileSync(join(projectFixture,'package.json'),JSON.stringify({name:'rv-runtime-fixture',private:true,type:'module'}));
+  symlinkSync(resolve('node_modules'),join(projectFixture,'node_modules'),'junction');
+  writeFileSync(join(projectFixture,'index.html'),`<!doctype html><meta charset="utf-8"><title>RV Server Fixture</title><body>RV SERVER FIXTURE<script>parent.postMessage(${JSON.stringify(token)},'http://127.0.0.1:1420')</script></body>`);
+  await main.evaluate(`localStorage.setItem(${JSON.stringify(historyKey)},${JSON.stringify(JSON.stringify([{path:projectFixture,pinned:false,used:1}]))});setTimeout(()=>location.reload(),50);true`);
+  await sleep(1000);
+  await until('Server fixture history UI',()=>main.evaluate(`!!document.querySelector('button.history-toggle')&&!document.querySelector('.project-bar')`));
+  await historyClick('button.history-toggle');
+  await until('Server fixture listed',()=>main.evaluate(`document.querySelector('.recent-row button')?.textContent.trim()===${JSON.stringify(fixtureName)}`));
+  await historyText(fixtureName);
+  await until('Fixture selected',()=>main.evaluate(`document.querySelector('.project-bar span')?.title===${JSON.stringify(projectFixture)}`));
+  serverMain=main;
+  // Override only the expected consent prompt in this temporary test session.
+  await main.evaluate(`(()=>{window.__rvOriginalConfirm=window.confirm;window.confirm=message=>{if(message==='Start Vite in this trusted project? Its configuration and plugins may execute code.')return true;throw Error('Unexpected confirmation: '+message)};window.__rvServerMessages=[];window.addEventListener('message',e=>{if(e.data===${JSON.stringify(token)}&&[...document.querySelectorAll('iframe')].some(f=>f.contentWindow===e.source&&new URL(f.src).origin===e.origin))window.__rvServerMessages.push(e.origin)});return true})()`);
+  async function serverButton(text){return main.evaluate(`(()=>{const b=[...document.querySelectorAll('.project-bar button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b||b.disabled)throw Error('Server button unavailable');b.click();return true})()`);}
+  async function serverStart(){
+    await main.evaluate(`window.__rvServerMessages=[];true`);
+    await serverButton('Start');
+    const address=await until('Start UI and automatic URL',async()=>{
+      const state=await main.evaluate(`({status:document.querySelector('.project-bar [role="status"]')?.textContent,url:document.querySelector('input[aria-label="Project URL"]')?.value,error:document.querySelector('[role="alert"]')?.textContent})`);
+      if(state.error)throw Error(state.error);
+      return state.status?.startsWith('Server reachable')&&/^http:\/\/127\.0\.0\.1:\d+$/.test(state.url)&&state.status.includes(state.url)?state.url:null;
+    },40000);
+    const response=await fetch(address,{signal:AbortSignal.timeout(5000)});assert(response.ok,'Server HTTP failed');assert((await response.text()).includes('RV SERVER FIXTURE'),'Unexpected server response');
+    await until('Actual iframe script executed',()=>main.evaluate(`window.__rvServerMessages.includes(${JSON.stringify(address)})`));
+    return address;
+  }
+  async function portClosed(address){const port=Number(new URL(address).port);return new Promise(resolve=>{const sock=createConnection({host:'127.0.0.1',port});sock.once('connect',()=>{sock.destroy();resolve(false)});sock.once('error',e=>{sock.destroy();resolve(e.code==='ECONNREFUSED')});sock.setTimeout(1000,()=>{sock.destroy();resolve(false)});});}
+  async function serverStop(address){await serverButton('Stop');await until('Stop UI',()=>main.evaluate(`document.querySelector('.project-bar [role="status"]')?.textContent==='Server stopped'&&[...document.querySelectorAll('.project-bar button')].some(b=>b.textContent==='Start'&&!b.disabled)`));await until('Server port closed',()=>portClosed(address));assert.equal(await main.evaluate(`window.__TAURI_INTERNALS__.invoke('dev_server_status')`),false);}
+  const firstAddress=await serverStart();
+  console.log('PASS: Start server through UI, automatic URL and actual web preview rendering');
+  await serverStop(firstAddress);
+  const secondAddress=await serverStart();await serverStop(secondAddress);
+  await main.evaluate(`window.confirm=window.__rvOriginalConfirm;delete window.__rvOriginalConfirm;true`);
+  serverMain=null;
+  console.log('PASS: Stop and restart server through UI, closed listening ports and backend status');
   // Restore the original storage even if the WebView ignored the temporary profile setting.
   await main.evaluate(`(()=>{const v=${JSON.stringify(historyBackup)};if(v===null)localStorage.removeItem(${JSON.stringify(historyKey)});else localStorage.setItem(${JSON.stringify(historyKey)},v);return true})()`);
   historyMain=null;
@@ -125,4 +165,4 @@ try {
   } finally {rmSync(captureDir,{recursive:true,force:true});}
   console.log('ALL WINDOWS RUNTIME TESTS PASSED');
 } catch(e){console.error('RUNTIME FAIL:',e.message);process.exitCode=1;}
-finally {if(historyMain){try{await historyMain.evaluate(`(()=>{const v=${JSON.stringify(historyBackup)};if(v===null)localStorage.removeItem('rv-preview-studio.recent.v1');else localStorage.setItem('rv-preview-studio.recent.v1',v);return true})()`);}catch(e){console.error('History restore failed:',e.message);process.exitCode=1;}}for(const ws of sockets)ws.close();for(const p of children.reverse()){if(p.pid&&p.exitCode===null){spawnSync('taskkill.exe',['/PID',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:10000});}}if(server){server.closeAllConnections();server.close();}if(profile){try{rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:300});}catch(e){console.error("Temporary test profile cleanup failed:",e.message);process.exitCode=1;}}}
+finally {if(serverMain){try{await serverMain.evaluate(`window.__TAURI_INTERNALS__.invoke('stop_dev_server')`);}catch(e){console.error('Server stop cleanup failed:',e.message);process.exitCode=1;}}if(historyMain){try{await historyMain.evaluate(`(()=>{const v=${JSON.stringify(historyBackup)};if(v===null)localStorage.removeItem('rv-preview-studio.recent.v1');else localStorage.setItem('rv-preview-studio.recent.v1',v);return true})()`);}catch(e){console.error('History restore failed:',e.message);process.exitCode=1;}}for(const ws of sockets)ws.close();for(const p of children.reverse()){if(p.pid&&p.exitCode===null){spawnSync('taskkill.exe',['/PID',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore',timeout:10000});}}if(server){server.closeAllConnections();server.close();}if(projectFixture){try{rmSync(projectFixture,{recursive:true,force:true,maxRetries:5,retryDelay:300});}catch(e){console.error("Fixture cleanup failed:",e.message);process.exitCode=1;}}if(profile){try{rmSync(profile,{recursive:true,force:true,maxRetries:5,retryDelay:300});}catch(e){console.error("Temporary test profile cleanup failed:",e.message);process.exitCode=1;}}}
