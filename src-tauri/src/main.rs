@@ -15,63 +15,55 @@ fn validate(url: &str, width: u32, height: u32, device: &str) -> Result<tauri::U
 }
 fn resizable(device: &str) -> bool { device == "Desktop" }
 
+mod native_fit;
 #[tauri::command]
 async fn open_native_preview(app: tauri::AppHandle, window: WebviewWindow, url: String, width: u32, height: u32, device: String) -> Result<(), String> {
     if window.label() != "main" { return Err("Only the main window can open previews.".into()); }
     let parsed = validate(&url, width, height, &device)?;
     let label = format!("preview-{}", device.to_lowercase());
-    let title = format!("RV Native Preview - {device} ({width} x {height})");
     let flexible = resizable(&device);
-    if let Some(existing) = app.get_webview_window(&label) {
-        if !flexible {
-            existing.set_min_size(None::<tauri::LogicalSize<f64>>).map_err(|e| e.to_string())?;
-            existing.set_max_size(None::<tauri::LogicalSize<f64>>).map_err(|e| e.to_string())?;
-        }
-        existing.set_size(tauri::LogicalSize::new(width as f64, height as f64)).map_err(|e| e.to_string())?;
-        if !flexible {
-            let size = tauri::LogicalSize::new(width as f64, height as f64);
-            existing.set_min_size(Some(size)).map_err(|e| e.to_string())?;
-            existing.set_max_size(Some(size)).map_err(|e| e.to_string())?;
-        }
-        existing.set_resizable(flexible).map_err(|e| e.to_string())?;
-        existing.set_maximizable(flexible).map_err(|e| e.to_string())?;
-        let actual = existing.is_resizable().map_err(|e| e.to_string())?;
-        if actual != flexible {
-            return Err("Native window resize policy failed".into());
-        }
-        println!("[RV RUNTIME] Device: {} | Resizable: {}", device, actual);
-        existing.set_title(&title).map_err(|e| e.to_string())?;
-        existing.navigate(parsed).map_err(|e| e.to_string())?;
-        existing.unminimize().map_err(|e| e.to_string())?;
-        existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(parsed))
-        .title(title)
-        .inner_size(width as f64, height as f64)
-        .resizable(flexible)
-        .maximizable(flexible)
-        .on_navigation(|url| matches!(url.scheme(), "http" | "https"))
-        ;
-    let builder = if flexible {
-        builder
+    let existing = app.get_webview_window(&label);
+    let monitor = match existing.as_ref() { Some(p) => p.current_monitor(), None => window.current_monitor() }.map_err(|e| e.to_string())?.ok_or("Monitor unavailable")?;
+    let dpi = monitor.scale_factor();
+    let area = monitor.work_area();
+    let (w,h,zoom) = native_fit::fit(width,height,area.size.width as f64 / dpi,area.size.height as f64 / dpi)?;
+    let title = format!("RV Native Preview - {device} ({width} x {height}) - Fit {:.0}%",zoom*100.0);
+    let size = tauri::LogicalSize::new(w,h);
+    let preview = if let Some(p) = existing {
+        p.unminimize().map_err(|e| e.to_string())?;
+        if p.is_maximized().map_err(|e| e.to_string())? { p.unmaximize().map_err(|e| e.to_string())?; }
+        p.set_min_size(None::<tauri::LogicalSize<f64>>).map_err(|e| e.to_string())?;
+        p.set_max_size(None::<tauri::LogicalSize<f64>>).map_err(|e| e.to_string())?;
+        p.set_size(size).map_err(|e| e.to_string())?;
+        p.set_title(&title).map_err(|e| e.to_string())?;
+        p.navigate(parsed).map_err(|e| e.to_string())?;
+        p
     } else {
-        builder
-            .min_inner_size(width as f64, height as f64)
-            .max_inner_size(width as f64, height as f64)
+        WebviewWindowBuilder::new(&app, label, WebviewUrl::External(parsed))
+            .title(title).inner_size(w,h).visible(false)
+            .resizable(flexible).maximizable(flexible)
+            .on_navigation(|url| matches!(url.scheme(), "http" | "https"))
+            .build().map_err(|e| e.to_string())?
     };
-    let preview = builder.build().map_err(|e| e.to_string())?;
-
+    if !flexible {
+        preview.set_min_size(Some(size)).map_err(|e| e.to_string())?;
+        preview.set_max_size(Some(size)).map_err(|e| e.to_string())?;
+    }
     preview.set_resizable(flexible).map_err(|e| e.to_string())?;
     preview.set_maximizable(flexible).map_err(|e| e.to_string())?;
-
+    preview.set_zoom(zoom).map_err(|e| e.to_string())?;
     let actual = preview.is_resizable().map_err(|e| e.to_string())?;
-    if actual != flexible {
-        return Err("Native window resize policy failed".into());
-    }
-    println!("[RV RUNTIME] Device: {} | Resizable: {}", device, actual);
+    if actual != flexible { return Err("Native window resize policy failed".into()); }
+    let outer = preview.outer_size().map_err(|e| e.to_string())?;
+    let x = area.position.x + (area.size.width.saturating_sub(outer.width)/2) as i32;
+    let y = area.position.y + (area.size.height.saturating_sub(outer.height)/2) as i32;
+    preview.set_position(tauri::PhysicalPosition::new(x,y)).map_err(|e| e.to_string())?;
+    preview.show().map_err(|e| e.to_string())?;
+    preview.set_focus().map_err(|e| e.to_string())?;
+    println!("[RV FIT] Device: {device} | Target: {width}x{height} | Logical window: {w:.1}x{h:.1} | Zoom: {zoom:.3} | Resizable: {actual}");
     Ok(())
 }
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![open_native_preview, local_probe::check_local_server, refresh::refresh_native_previews])
