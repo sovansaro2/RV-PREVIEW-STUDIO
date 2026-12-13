@@ -10,12 +10,12 @@ import { normalizeUrl } from './url.mjs';
 import { connectionMessage, connectionError, type ConnectionState } from './connection.mjs';
 import { presets, viewport, fitScale } from './devices.mjs';
 type Mode = keyof typeof presets | 'Split';
-function Preview({url,w,h,kind,revision,zoom}:{url:string,w:number,h:number,kind:string,revision:number,zoom:number}) {
+const Preview = React.memo(function Preview({url,w,h,kind,revision,zoom}:{url:string,w:number,h:number,kind:string,revision:number,zoom:number}) {
  const ref=useRef<HTMLDivElement>(null); const [size,setSize]=useState({w:1,h:1});
- useEffect(()=>{const el=ref.current!;const observer=new ResizeObserver(([e])=>setSize({w:e.contentRect.width,h:e.contentRect.height}));observer.observe(el);return ()=>observer.disconnect()},[]);
+ useEffect(()=>{const el=ref.current!;const observer=new ResizeObserver(([e])=>{if(!e)return;const {width:w,height:h}=e.contentRect;setSize(previous=>previous.w===w&&previous.h===h?previous:{w,h});});observer.observe(el);return ()=>observer.disconnect()},[]);
  const scale=fitScale(size.w,size.h,w,h,zoom);
  return <section className="preview" ref={ref}><div className="device-label">{kind} <span>{w} × {h}</span></div><div className="device-wrap" style={{width:w*scale,height:h*scale}}><div className={'device '+kind.toLowerCase()} style={{width:w,height:h,transform:`scale(${scale})`}}>{url?<iframe key={revision+url} title={kind+' preview'} src={url} sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"/>:<div className="demo"><header><strong>RV / DEMO</strong><span>Preview</span></header><main><small>RESPONSIVE WORKSPACE</small><h1>Make room for your ideas.</h1><p>Open a running project to see it at any screen size.</p><div className="demo-grid">{['Design','Develop','Preview'].map(x=><article key={x}>{x}</article>)}</div></main></div>}</div></div></section>
-}
+});
 function App(){const [draft,setDraft]=useState('http://localhost:5173');const [url,setUrl]=useState('');const [mode,setMode]=useState<Mode>('Split');const [preset,setPreset]=useState(0);const [rot,setRot]=useState(false);const [zoom,setZoom]=useState(1);const [rev,setRev]=useState(0);const [error,setError]=useState('');const [nativeBusy,setNativeBusy]=useState(false);const [status,setStatus]=useState<ConnectionState>('idle');const lastAction=useRef<'web'|'native'|'refresh'>('web');const busy=useRef(false);const [refreshInfo,setRefreshInfo]=useState('');
  async function checkedUrl(){
   const normalized=normalizeUrl(draft);
