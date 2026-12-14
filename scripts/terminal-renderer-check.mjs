@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer, Socket } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export async function terminalRendererCheck(main) {
@@ -133,6 +138,88 @@ export async function terminalRendererCheck(main) {
   await main.evaluate(`Array.from(document.querySelectorAll('[aria-label="Confirm end terminal sessions"] button')).find(b=>b.textContent==='Cancel').click()`);
   assert.equal(await paneId('server'),panelServer); assert.equal(await paneId('development'),first);
   console.log('PASS: Hide/show retains both session IDs, active tab, output and background execution; cancel End preserves sessions');
+
+  // Real Git + Vite workflow: isolated fixture, installed CLI, loopback only.
+  const projectRoot=fileURLToPath(new URL('../',import.meta.url));
+  const viteCli=join(projectRoot,'node_modules','vite','bin','vite.js');
+  assert.ok(existsSync(viteCli),'Installed Vite CLI missing');
+  const fixture=mkdtempSync(join(tmpdir(),'rv-terminal-vite-'));
+  const fixtureMarker='RV_TERMINAL_VITE_'+Date.now();
+  const psQuote=value=>"'"+String(value).replaceAll("'","''")+"'";
+  const port=await new Promise((resolve,reject)=>{
+    const listener=createServer(); listener.once('error',reject);
+    listener.listen(0,'127.0.0.1',()=>{const port=listener.address().port;listener.close(e=>e?reject(e):resolve(port));});
+  });
+  const url='http://127.0.0.1:'+port+'/';
+  async function httpReady() {
+    try {const response=await fetch(url,{signal:AbortSignal.timeout(1500)});return response.ok&&(await response.text()).includes(fixtureMarker);}catch{return false;}
+  }
+  async function portClosed() {
+    return await new Promise((resolve)=>{
+      const socket=new Socket();
+      socket.setTimeout(1000);socket.once('connect',()=>{socket.destroy();resolve(false);});
+      socket.once('timeout',()=>{socket.destroy();resolve(false);});
+      socket.once('error',e=>{socket.destroy();resolve(e.code==='ECONNREFUSED');});
+      socket.connect(port,'127.0.0.1');
+    });
+  }
+  async function untilNode(label,fn,ms=25000) {
+    const deadline=Date.now()+ms;
+    while(Date.now()<deadline){if(await fn())return;await sleep(150);}
+    throw Error(label+' timed out');
+  }
+  async function tabKey(slot,key,code,keyCode,ctrlKey=false) {
+    await main.evaluate(`(()=>{const t=document.querySelector('#rv-pane-${slot} textarea');if(!t)throw Error('Missing tab input');t.focus();const e=new KeyboardEvent('keydown',${JSON.stringify({key,code,bubbles:true,cancelable:true,ctrlKey})});Object.defineProperty(e,'keyCode',{get:()=>${keyCode}});Object.defineProperty(e,'which',{get:()=>${keyCode}});t.dispatchEvent(e);return true})()`);
+  }
+  // A running foreground process has no PowerShell prompt. Selection must not require one.
+  const paneSelected=slot=>`(()=>{const p=document.querySelector('#rv-pane-${slot}');const t=document.querySelector('#rv-tab-${slot}');const c=document.querySelector('#rv-terminal-content');const s=p?.querySelector('.rv-terminal-status');return !!(c&&!c.hidden&&p&&!p.hidden&&t?.getAttribute('aria-selected')==='true'&&p.querySelector('.rv-terminal-host')?.clientWidth>0&&p.querySelector('.rv-terminal-host')?.clientHeight>0&&s?.dataset.sessionId&&s.querySelector('[role=status]')?.textContent==='Connected')})()`;
+  const selectTab=async slot=>{await main.evaluate(`document.querySelector('#rv-tab-${slot}').click()`);await wait(slot+' selected',paneSelected(slot));};
+  const gitMarker='RV_GIT_REAL_OK';
+  const gitCommand="git -C "+psQuote(projectRoot)+" status --short; if ($LASTEXITCODE -eq 0) { [Console]::WriteLine(('RV_GIT_'+'REAL_OK')) }";
+  const countGit=()=>main.evaluate(`Array.from(document.querySelectorAll('#rv-pane-development .xterm-rows > div'),e=>e.textContent.trim()).filter(s=>s===${JSON.stringify(gitMarker)}).length`);
+  let launched=false;
+  try {
+    writeFileSync(join(fixture,'index.html'),'<!doctype html><html><body>'+fixtureMarker+'</body></html>');
+    assert.ok(await portClosed(),'Reserved fixture port already occupied');
+    await selectTab('server'); await wait('Server prompt before Vite',paneReady('server'));
+    await tabCommand('server','& '+psQuote(process.execPath)+' '+psQuote(viteCli)+' '+psQuote(fixture)+' --host 127.0.0.1 --port '+port+' --strictPort');
+    launched=true;
+    await untilNode('Real Vite HTTP fixture',httpReady,30000);
+    await selectTab('development');
+    await tabCommand('development',gitCommand);
+    await wait('Git status success',paneLine('development',gitMarker));
+    assert.ok(await httpReady(),'Vite stopped while Git ran');
+    const before=await countGit();
+    await click(); await wait('Real workflow hidden',hidden);
+    await sleep(800); assert.ok(await httpReady(),'Vite stopped while panel hidden');
+    assert.equal(await paneId('development'),first); assert.equal(await paneId('server'),panelServer);
+    await click(); await wait('Development restored',paneReady('development'));
+    assert.equal(await main.evaluate(`document.querySelector('#rv-tab-development').getAttribute('aria-selected')`),'true');
+    await tabKey('development','ArrowUp','ArrowUp',38); await tabKey('development','Enter','Enter',13);
+    await wait('Git history after hide/show',`Array.from(document.querySelectorAll('#rv-pane-development .xterm-rows > div'),e=>e.textContent.trim()).filter(s=>s===${JSON.stringify(gitMarker)}).length>${before}`);
+    for(let i=0;i<3;i++) {
+      await selectTab('server'); await selectTab('development');
+      assert.equal(await paneId('development'),first); assert.equal(await paneId('server'),panelServer);
+      assert.ok(await httpReady(),'Vite stopped on tab switch');
+    }
+    console.log('PASS: Real Vite HTTP, concurrent Git, hide/show history replay and three retained tab switches');
+    await selectTab('server'); await tabKey('server','c','KeyC',67,true);
+    await untilNode('Vite port released by Ctrl+C',portClosed,20000);
+    await wait('Server prompt after Ctrl+C',paneReady('server'));
+    await tabCommand('server',"[Console]::WriteLine(('RV_VITE_'+'STOPPED'))");
+    await wait('Server shell recovered',paneLine('server','RV_VITE_STOPPED'));
+    launched=false;
+    await selectTab('development');
+    await tabCommand('development',"[Console]::WriteLine(('RV_GIT_'+'SURVIVED'))");
+    await wait('Development unaffected by Server Ctrl+C',paneLine('development','RV_GIT_SURVIVED'));
+    assert.equal(await paneId('development'),first); assert.equal(await paneId('server'),panelServer);
+    console.log('PASS: Server Ctrl+C releases Vite port; both shells remain usable');
+  } finally {
+    // Only signal this fixture's Server shell; never kill unrelated Node processes.
+    if(launched){try{if(!(await portClosed())){await selectTab('server');assert.equal(await paneId('server'),panelServer);await tabKey('server','c','KeyC',67,true);await untilNode('Fixture cleanup port release',portClosed,10000);}}catch(e){console.error('Vite fixture cleanup:',e.message);}}
+    rmSync(fixture,{recursive:true,force:true,maxRetries:5,retryDelay:200});
+  }
+
   await endSessions(); await wait('Both renderers removed',collapsed);
   await closed(first); await closed(panelServer);
   await openDefaultAndCloseServer('Default tabs restored after End');
