@@ -8,6 +8,8 @@ export async function terminalRendererCheck(main) {
     const end = Date.now()+ms;
     while(Date.now()<end) { if(await main.evaluate(expression)) return; await sleep(150); }
     const status=await main.evaluate(`document.querySelector('.rv-terminal-status')?.textContent ?? ''`);
+    const visible=await main.evaluate(`Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim())`);
+    console.log('Terminal rows at timeout:', JSON.stringify(visible));
     throw Error(label+' timed out: '+status);
   }
   const collapsed = `document.querySelector('${button}')?.getAttribute('aria-expanded')==='false'&&!document.querySelector('.rv-terminal-host')`;
@@ -39,6 +41,24 @@ export async function terminalRendererCheck(main) {
   const rows = () => main.evaluate(`Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim())`);
   const lineSeen = marker => `Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim()).includes(${JSON.stringify(marker)})`;
   const enter=()=>key('Enter','Enter',13);
+  // Record the actual values rather than timing out on the expected values.
+  async function encodingProbe(stage) {
+    const prefix = 'RV_CP_' + stage + ':';
+    const command = "[Console]::WriteLine(('RV_CP_'+'" + stage + ":')+([Console]::InputEncoding.CodePage.ToString())+':'+([Console]::OutputEncoding.CodePage.ToString())+':'+($OutputEncoding.CodePage.ToString()))";
+    await paste(command); await enter();
+    const pattern = '^' + prefix + '[0-9]+:[0-9]+:[0-9]+$';
+    try {
+      await wait('Encoding report '+stage, `Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim()).some(s=>new RegExp(${JSON.stringify(pattern)}).test(s))`, 12000);
+    } catch (e) {
+      console.log('Encoding diagnostic rows '+stage+':', JSON.stringify(await rows()));
+      throw e;
+    }
+    const actual = (await rows()).find(s=>new RegExp(pattern).test(s));
+    console.log('ENCODING '+stage+': '+actual);
+    return actual === prefix+'65001:65001:65001';
+  }
+  const initialEncodingOK = await encodingProbe('INITIAL');
+
   await paste("[Console]::WriteLine(('RV_KEY_' + 'EDIT_OK'))x");
   await key('Backspace','Backspace',8);
   await enter();
@@ -62,6 +82,51 @@ export async function terminalRendererCheck(main) {
   await wait('Ctrl+C returns control to shell',lineSeen('RV_INT_RECOVERED'),12000);
   assert.equal((await rows()).includes('RV_INT_END'),false,'Interrupted command completed unexpectedly');
   console.log('PASS: Ctrl+C interrupts foreground command and shell remains usable');
+  const afterInterruptEncodingOK = await encodingProbe('AFTER_INTERRUPT');
+
+
+  // Verify Unicode input independently of font shaping by emitting UTF-16 code units.
+  const khmer = 'ភាសាខ្មែរ';
+  const mixed = 'RV ' + khmer + ' OK';
+  const codes = Array.from(mixed, c => c.charCodeAt(0)).join(',');
+  await paste("[Console]::WriteLine(('RV_U_'+'C:')+(([int[]][char[]]'"+mixed+"') -join ','))"); await enter();
+  // Long code-unit lines can wrap in narrow terminal viewports; join rows without padding.
+  await wait('Khmer input code units',`Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim()).join('').includes(${JSON.stringify('RV_U_C:'+codes)})`);
+  console.log('PASS: Khmer and English input code units preserved through xterm and native shell');
+  const afterUnicodeEncodingOK = await encodingProbe('AFTER_UNICODE_INPUT');
+  assert.ok(initialEncodingOK && afterInterruptEncodingOK && afterUnicodeEncodingOK,
+    'Automatic UTF-8 verification failed; inspect INITIAL, AFTER_INTERRUPT and AFTER_UNICODE_INPUT reports (input:output:PowerShell pipeline)');
+  console.log('PASS: Automatic UTF-8 startup code pages and encoding retained after interrupt and Unicode input');
+  // Construct the output in PowerShell, avoiding a false match on the echoed command.
+  const letters = 'កខគ';
+  const unicodeOutput = 'RV:' + letters + ':OK';
+  await paste("[Console]::WriteLine(('RV'+':')+(-join ([char[]](6016,6017,6018)))+':OK')"); await enter();
+  await wait('Khmer output in renderer',lineSeen(unicodeOutput));
+  console.log('PASS: Native Khmer and English output rendered in xterm DOM');
+
+  const fitSize = () => main.evaluate(`(()=>{const m=document.querySelector('.rv-terminal-status span:last-child')?.textContent.match(/^(\\d+)\\s*×\\s*(\\d+)$/);return m?[Number(m[1]),Number(m[2])]:null})()`);
+  const initialSize = await fitSize();
+  assert.ok(initialSize?.every(n=>n>0),'Initial terminal dimensions missing');
+  // Change the dock height and width without changing the app's persisted layout.
+  const oldStyle = await main.evaluate(`(()=>{const e=document.querySelector('.rv-terminal-content');const old=e.getAttribute('style');e.style.height='300px';e.style.width='min(560px, 100%)';return old})()`);
+  try {
+    await wait('Terminal fitted size changed',`(()=>{const m=document.querySelector('.rv-terminal-status span:last-child')?.textContent.match(/^(\\d+)\\s*×\\s*(\\d+)$/);return !!m&&(Number(m[1])!==${initialSize[0]}||Number(m[2])!==${initialSize[1]})&&Number(m[1])>=25&&Number(m[2])>=4})()`);
+    const resized = await fitSize();
+    await sleep(700);
+    // Verify the shell sees the new dimensions, not only the renderer label.
+    await paste("[Console]::WriteLine(('RV_SZ_'+ 'NEW:')+[Console]::WindowWidth+'x'+[Console]::WindowHeight)"); await enter();
+    await wait('Native console dimensions match fit',lineSeen('RV_SZ_NEW:'+resized[0]+'x'+resized[1]));
+    assert.equal(await getId(),first,'Resize replaced the shell session');
+    console.log('PASS: xterm fit and native PowerShell console dimensions match after resize');
+  } finally {
+    await main.evaluate(`(()=>{const e=document.querySelector('.rv-terminal-content');const old=${JSON.stringify(oldStyle)};if(old===null)e.removeAttribute('style');else e.setAttribute('style',old);return true})()`);
+  }
+  await wait('Original terminal size restored',`document.querySelector('.rv-terminal-status span:last-child')?.textContent===${JSON.stringify(initialSize[0]+' × '+initialSize[1])}`);
+  await sleep(700);
+  await paste("[Console]::WriteLine(('RV_SZ_'+ 'BACK:')+[Console]::WindowWidth+'x'+[Console]::WindowHeight)"); await enter();
+  await wait('Native dimensions restored',lineSeen('RV_SZ_BACK:'+initialSize[0]+'x'+initialSize[1]));
+  assert.equal(await getId(),first,'Restore replaced the shell session');
+  console.log('PASS: Terminal resize restoration and same-session command execution');
 
   await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');const d=new DataTransfer();d.setData('text/plain','blocked\\r\\ncommand');const e=new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true});t.dispatchEvent(e);return e.defaultPrevented})()`).then(v=>assert.equal(v,true));
   await wait('Multiline paste rejected',`document.querySelector('.rv-terminal-status [role=status]')?.textContent.includes('Paste blocked')`);
@@ -69,6 +134,10 @@ export async function terminalRendererCheck(main) {
   await click(); await wait('Terminal collapsed',collapsed); await closed(first);
   await click(); await wait('Terminal reopened',rendered);
   const second=await getId(); assert.notEqual(second,first);
+  assert.ok(await encodingProbe('REOPEN'), 'Reopened session encoding is not UTF-8');
+  await paste("[Console]::WriteLine(('RV_RE_'+'OPEN:')+(-join ([char[]](6016,6017,6018)))+':OK')"); await enter();
+  await wait('Reopened Khmer output',lineSeen('RV_RE_OPEN:កខគ:OK'));
+  console.log('PASS: Reopened session retains automatic UTF-8 and Khmer output');
   assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1,'Duplicate terminal renderer');
   await click(); await wait('Terminal closed after test',collapsed); await closed(second);
   console.log('PASS: Terminal hide and reopen without duplicate renderer; native sessions closed');

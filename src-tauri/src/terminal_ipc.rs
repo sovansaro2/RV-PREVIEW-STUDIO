@@ -86,7 +86,8 @@ fn authorize(window: &tauri::WebviewWindow) -> Result<(), String> {
 }
 fn shell() -> CommandBuilder {
     #[cfg(windows)]
-    { let mut command = CommandBuilder::new("powershell.exe"); command.args(["-NoLogo", "-NoProfile"]); command }
+    { let mut command = CommandBuilder::new("powershell.exe"); command.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command",
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding"]); command }
     #[cfg(not(windows))]
     { let mut command = CommandBuilder::new("/bin/zsh"); command.arg("-f"); command }
 }
