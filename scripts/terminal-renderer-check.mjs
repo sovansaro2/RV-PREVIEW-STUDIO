@@ -30,6 +30,24 @@ export async function terminalRendererCheck(main) {
   await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');const e=new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true});Object.defineProperty(e,'keyCode',{get:()=>13});Object.defineProperty(e,'which',{get:()=>13});t.dispatchEvent(e);return true})()`);
   await wait('Renderer command output',`document.querySelector('.rv-terminal-host .xterm-rows')?.textContent.includes('RV_UI_ROUNDTRIP_OK')`);
   console.log('PASS: xterm paste and Enter reach native shell; actual command output rendered');
+  // Tab state is independent of the single live renderer in this phase.
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-tabs [role=tab]').length`),1);
+  await main.evaluate(`document.querySelector('[aria-label="Add Server tab"]').click()`);
+  await wait('Server placeholder selected',`document.querySelector('#rv-tab-server')?.getAttribute('aria-selected')==='true' && !document.querySelector('#rv-pane-server')?.hidden && document.querySelector('#rv-pane-development')?.hidden && document.querySelector('#rv-pane-server')?.textContent.includes('Shell not connected')`);
+  assert.equal(await getId(),first,'Tab state must not replace native session');
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1);
+  await main.evaluate(`document.querySelector('#rv-tab-development').click()`);
+  await wait('Development tab restored',rendered);
+  assert.equal(await getId(),first,'Switching tab must retain native session');
+  await main.evaluate(`document.querySelector('#rv-tab-server').click()`);
+  await wait('Server tab selected again',`document.querySelector('#rv-tab-server')?.getAttribute('aria-selected')==='true'`);
+  await main.evaluate(`document.querySelector('[aria-label="Remove Server tab"]').click()`);
+  await wait('Development fallback after removal',rendered);
+  assert.equal(await getId(),first);
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-tabs [role=tab]').length`),1);
+  assert.equal(await main.evaluate(`document.querySelector('#rv-pane-server')===null`),true);
+  console.log('PASS: Tab bar add, select, switch and remove placeholder; live Development session retained');
+
 
   // Send keys through the same xterm textarea handler used by the roundtrip above.
   async function key(key, code, keyCode, ctrlKey=false) {
