@@ -19,14 +19,34 @@ export async function terminalIpcCheck(main, restricted) {
   const reject=async(command,args,pattern)=>{const r=await call(command,args);assert.equal(r.kind,'rejected');assert.match(r.reason,pattern);};
   await reject('terminal_create',{rows:0,cols:80},/Terminal dimensions/);
   await reject('terminal_status',{sessionId:'missing'},/Unknown terminal session/);
-  let id;
+  let id, secondId;
   try {
     const created=await call('terminal_create',{rows:24,cols:80});
     assert.equal(created.kind,'allowed',JSON.stringify(created));
     id=created.value;
     assert.match(id,/^terminal-\d+$/);
     assert.deepEqual(await call('terminal_status',{sessionId:id}),{kind:'allowed',value:null});
-    await reject('terminal_create',{rows:24,cols:80},/already exists/);
+    const extra=await call('terminal_create',{rows:30,cols:100});
+    assert.equal(extra.kind,'allowed',JSON.stringify(extra));
+    secondId=extra.value;
+    assert.match(secondId,/^terminal-\d+$/);
+    assert.notEqual(secondId,id);
+    assert.deepEqual(await call('terminal_status',{sessionId:secondId}),{kind:'allowed',value:null});
+    await reject('terminal_create',{rows:24,cols:80},/session limit reached/);
+    assert.equal((await call('terminal_resize',{sessionId:secondId,rows:35,cols:110})).kind,'allowed');
+    assert.deepEqual(await call('terminal_status',{sessionId:id}),{kind:'allowed',value:null});
+    assert.equal((await call('terminal_close',{sessionId:secondId})).kind,'allowed');
+    await reject('terminal_status',{sessionId:secondId},/Unknown terminal session/);
+    secondId=undefined;
+    assert.deepEqual(await call('terminal_status',{sessionId:id}),{kind:'allowed',value:null});
+    const replacement=await call('terminal_create',{rows:24,cols:80});
+    assert.equal(replacement.kind,'allowed',JSON.stringify(replacement));
+    secondId=replacement.value;
+    assert.notEqual(secondId,id);
+    assert.notEqual(secondId,extra.value);
+    assert.equal((await call('terminal_close',{sessionId:secondId})).kind,'allowed');
+    secondId=undefined;
+    console.log('PASS: Two native sessions, capacity limit, independent close and slot reuse');
     await reject('terminal_resize',{sessionId:id,rows:501,cols:80},/Terminal dimensions/);
     await reject('terminal_close',{sessionId:'missing'},/Unknown terminal session/);
     assert.equal((await call('terminal_resize',{sessionId:id,rows:40,cols:120})).kind,'allowed');
@@ -111,6 +131,7 @@ export async function terminalIpcCheck(main, restricted) {
     id=undefined;
     console.log('PASS: Terminal session create/status/resize/close, stale IDs and remote IPC blocked');
   } finally {
+    if(secondId) await call('terminal_close',{sessionId:secondId});
     if(id) await call('terminal_close',{sessionId:id});
   }
 

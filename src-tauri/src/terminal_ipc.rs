@@ -32,11 +32,11 @@ mod tests {
     }
 }
 
-// One experimental session with bounded byte output.
+// Bounded multi-session registry with independent output buffers.
 // Input is exposed only through the authorized, bounded write command.
 use crate::terminal_pty::TerminalSession;
 use portable_pty::CommandBuilder;
-use std::{io::Read, sync::{Arc, Mutex}, collections::VecDeque, thread, time::{Duration, Instant}};
+use std::{io::Read, sync::{Arc, Mutex}, collections::{HashMap, VecDeque}, thread, time::{Duration, Instant}};
 use tauri::Manager;
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
@@ -61,13 +61,13 @@ impl OutputBuffer {
     }
 }
 struct Active {
-    id: String,
     session: TerminalSession,
     reader: thread::JoinHandle<()>,
     output: Arc<Mutex<OutputBuffer>>,
 }
 #[derive(Default)]
-struct Registry { active: Option<Active>, next: u64, shutting_down: bool }
+struct Registry { active: HashMap<String, Active>, next: u64, shutting_down: bool }
+const SESSION_LIMIT: usize = 2;
 #[derive(Default)]
 pub struct TerminalState(Mutex<Registry>);
 
@@ -92,11 +92,11 @@ fn shell() -> CommandBuilder {
     { let mut command = CommandBuilder::new("/bin/zsh"); command.arg("-f"); command }
 }
 fn active_mut<'a>(reg: &'a mut Registry, id: &str) -> Result<&'a mut Active, String> {
-    reg.active.as_mut().filter(|a| a.id == id).ok_or_else(|| "Unknown terminal session.".into())
+    reg.active.get_mut(id).ok_or_else(|| "Unknown terminal session.".into())
 }
 fn close_active(reg: &mut Registry, id: &str) -> Result<u32, String> {
     let status = active_mut(reg, id)?.session.terminate(Duration::from_secs(10))?;
-    let active = reg.active.take().expect("active session checked");
+    let active = reg.active.remove(id).expect("active session checked");
     drop(active.session);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !active.reader.is_finished() && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
@@ -117,7 +117,7 @@ pub async fn terminal_create(window: tauri::WebviewWindow, app: tauri::AppHandle
     authorize(&window)?;
     validate_dimensions(rows, cols)?;
     operate(app, move |reg| {
-        if reg.active.is_some() { return Err("A terminal session already exists.".into()); }
+        if reg.active.len() >= SESSION_LIMIT { return Err("Terminal session limit reached (2).".into()); }
         reg.next = reg.next.checked_add(1).ok_or_else(|| "Session identifiers exhausted.".to_string())?;
         let id = format!("terminal-{}", reg.next);
         let (session, mut reader) = TerminalSession::spawn(shell(), rows, cols)?;
@@ -136,7 +136,7 @@ pub async fn terminal_create(window: tauri::WebviewWindow, app: tauri::AppHandle
                 }
             }
         }).map_err(|e| e.to_string())?;
-        reg.active = Some(Active { id: id.clone(), session, reader, output });
+        reg.active.insert(id.clone(), Active { session, reader, output });
         Ok(id)
     }).await
 }
@@ -165,7 +165,8 @@ pub fn shutdown(app: &tauri::AppHandle) {
     let state = app.state::<TerminalState>();
     if let Ok(mut reg) = state.0.lock() {
         reg.shutting_down = true;
-        if let Some(id) = reg.active.as_ref().map(|a| a.id.clone()) {
+        let ids: Vec<String> = reg.active.keys().cloned().collect();
+        for id in ids {
             if let Err(err) = close_active(&mut reg, &id) { eprintln!("Terminal shutdown: {err}"); }
         }
     };
