@@ -56,10 +56,41 @@ export async function terminalRendererCheck(main) {
   assert.equal(await main.evaluate(paneLine('server','RV_TAB_DEV')),false);
   assert.equal(await paneId('server'),serverId); assert.equal(await paneId('development'),first);
   await main.evaluate(`document.querySelector('[aria-label="Remove Server tab"]').click()`);
+  const confirmGroup = '.rv-terminal-confirm';
+  const confirmButton = label => main.evaluate(`Array.from(document.querySelectorAll('.rv-terminal-confirm button')).find(b=>b.textContent===${JSON.stringify(label)}).click()`);
+  await wait('Close confirmation visible',`!!document.querySelector('${confirmGroup}')`);
+  await confirmButton('Cancel');
+  assert.equal(await paneId('server'),serverId);
+  await tabCommand('server',"[Console]::WriteLine(('RV_CLOSE_'+'CANCEL_OK'))");
+  await wait('Cancelled close keeps shell usable',paneLine('server','RV_CLOSE_CANCEL_OK'));
+  await main.evaluate(`document.querySelector('[aria-label="Remove Server tab"]').click()`);
+  await confirmButton('Close Server');
   await wait('Development fallback after removal',rendered); await closed(serverId);
   assert.equal(await getId(),first);
   assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1);
   console.log('PASS: Two live renderers, independent output, background execution, retained IDs and Server cleanup');
+  // Reopen, start a foreground command, and close the inactive Server tab.
+  await main.evaluate(`document.querySelector('[aria-label="Add Server tab"]').click()`);
+  await wait('Reopened Server ready',paneReady('server'));
+  const reopenedServer=await paneId('server'); assert.notEqual(reopenedServer,serverId);
+  await wait('Server focus',`document.activeElement===document.querySelector('#rv-pane-server textarea')`);
+  await tabCommand('server',"[Console]::WriteLine(('RV_CLOSE_'+'RUNNING')); Start-Sleep -Seconds 60");
+  await wait('Server running command',paneLine('server','RV_CLOSE_RUNNING'));
+  await main.evaluate(`document.querySelector('#rv-tab-development').click()`);
+  await wait('Development focus',`document.activeElement===document.querySelector('#rv-pane-development textarea')`);
+  await main.evaluate(`document.querySelector('[aria-label="Remove Server tab"]').click()`);
+  await wait('Inactive close confirmation',`!!document.querySelector('${confirmGroup}')`);
+  await confirmButton('Cancel');
+  assert.equal(await paneId('server'),reopenedServer);
+  assert.equal(await paneId('development'),first);
+  await main.evaluate(`document.querySelector('[aria-label="Remove Server tab"]').click()`);
+  await confirmButton('Close Server');
+  await closed(reopenedServer);
+  assert.equal(await paneId('development'),first);
+  await tabCommand('development',"[Console]::WriteLine(('RV_CLOSE_'+'DEV_OK'))");
+  await wait('Development survives inactive close',paneLine('development','RV_CLOSE_DEV_OK'));
+  console.log('PASS: Active and inactive Server close confirmation, cancel, focus, reopen and isolated cleanup');
+
 
   // Send keys through the same xterm textarea handler used by the roundtrip above.
   async function key(key, code, keyCode, ctrlKey=false) {
