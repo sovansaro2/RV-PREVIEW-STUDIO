@@ -139,6 +139,24 @@ export async function terminalRendererCheck(main) {
   await wait('Reopened Khmer output',lineSeen('RV_RE_OPEN:កខគ:OK'));
   console.log('PASS: Reopened session retains automatic UTF-8 and Khmer output');
   assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1,'Duplicate terminal renderer');
-  await click(); await wait('Terminal closed after test',collapsed); await closed(second);
+  // Exercise a normal shell exit through xterm, then verify registry cleanup.
+  await paste("[Console]::WriteLine(('RV_EXIT_'+'NORMAL_READY'))"); await enter();
+  await wait('Normal exit fixture ready',lineSeen('RV_EXIT_NORMAL_READY'));
+  await paste('exit 0'); await enter();
+  await wait('Shell exit reported and session released',`document.querySelector('.rv-terminal-status [role=status]')?.textContent==='Shell exited' && document.querySelector('.rv-terminal-status')?.dataset.sessionId===''`,30000);
+  await closed(second);
+  console.log('PASS: Normal shell exit through xterm reports Shell exited and releases native session');
+  await click(); await wait('Exited terminal collapsed',collapsed);
+  await click(); await wait('New shell after normal exit',rendered);
+  const third=await getId(); assert.match(third,/^terminal-\d+$/);
+  assert.notEqual(third,first); assert.notEqual(third,second);
+  await closed(second);
+  assert.ok(await encodingProbe('AFTER_EXIT'), 'New session encoding is not UTF-8');
+  await paste("[Console]::WriteLine(('RV_EXIT_'+'RECOVERED'))"); await enter();
+  await wait('New shell executes command',lineSeen('RV_EXIT_RECOVERED'));
+  assert.equal(await getId(),third,'Unexpected session change');
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1,'Duplicate renderer after exit');
+  console.log('PASS: Reopen after normal shell exit creates a fresh UTF-8 session and executes commands');
+  await click(); await wait('Terminal closed after test',collapsed); await closed(third);
   console.log('PASS: Terminal hide and reopen without duplicate renderer; native sessions closed');
 }

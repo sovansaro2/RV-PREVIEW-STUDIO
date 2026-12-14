@@ -68,17 +68,31 @@ export default function Renderer() {
         if (stopped) return;
         if (!fitted) throw new Error('Terminal has no fitted dimensions');
         let size = fitted;
+        let lastStatusCheck = 0;
+        let exitedAt: number | null = null;
+        let lastOutputAt = 0;
         id = await call<string>('terminal_create', size);
         if (stopped) return;
         ready = true; setSessionId(id); report('Connected'); terminal.focus();
         // Single in-flight command avoids overlapping access to the native registry.
         while (!stopped) {
-          if (overflow) throw new Error('Input queue limit reached; reconnect to continue');
-          const chunk = input.shift();
+          const now = performance.now();
+          if (exitedAt === null && now - lastStatusCheck >= 200) {
+            lastStatusCheck = now;
+            const code = await call<number | null>('terminal_status', { sessionId: id });
+            if (code !== null) {
+              exitedAt = performance.now(); lastOutputAt = exitedAt;
+              ready = false; input.length = 0; queued = 0;
+              report('Shell closing…');
+            }
+          }
+          if (stopped) break;
+          if (overflow && exitedAt === null) throw new Error('Input queue limit reached; reconnect to continue');
+          const chunk = exitedAt === null ? input.shift() : undefined;
           if (chunk) { queued -= chunk.length; await call('terminal_write', { sessionId: id, bytes: Array.from(chunk) }); }
           if (stopped) break;
           const next = fitted;
-          if (next && (next.rows !== size.rows || next.cols !== size.cols)) {
+          if (exitedAt === null && next && (next.rows !== size.rows || next.cols !== size.cols)) {
             await call('terminal_resize', { sessionId: id, ...next }); size = next;
           }
           if (stopped) break;
@@ -88,10 +102,22 @@ export default function Renderer() {
           if (batch.bytes.length) {
             // xterm decodes UTF-8 across chunks and emits DSR replies via onData.
             await new Promise<void>(resolve => terminal.write(Uint8Array.from(batch.bytes), resolve));
+            lastOutputAt = performance.now();
           }
           if (stopped) break;
-          if (batch.error) throw new Error(batch.error);
-          if (batch.eof) { final = 'Shell exited'; break; }
+          if (batch.error && exitedAt === null) throw new Error(batch.error);
+          if (exitedAt !== null) {
+            // ConPTY can retain the reader until its master is closed. Drain briefly
+            // after confirmed child exit, then release the native handles in finally.
+            const t = performance.now();
+            if (batch.eof || (!batch.bytes.length && t - lastOutputAt >= 250) || t - exitedAt >= 2000) {
+              final = 'Shell exited'; break;
+            }
+          } else if (batch.eof) {
+            const code = await call<number | null>('terminal_status', { sessionId: id });
+            if (code === null) throw new Error('Terminal output closed before shell exit');
+            final = 'Shell exited'; break;
+          }
           if (!input.length && !batch.bytes.length) await sleep(35);
         }
       } catch (e) { final = `Terminal error: ${String(e)}`; }
