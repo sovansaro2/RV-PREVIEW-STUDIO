@@ -6,8 +6,8 @@ import '@xterm/xterm/css/xterm.css';
 
 type Batch = { bytes: number[]; dropped: number; eof: boolean; error: string | null };
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-// A single owner across mount/unmount, including React StrictMode and rapid reopen.
-let lifecycle: Promise<void> = Promise.resolve();
+// Serialize mount/unmount only within the same tab slot.
+const lifecycles = new Map<string, Promise<void>>();
 const busy = (e: unknown) => String(e).includes('Terminal session busy or unavailable.');
 async function call<T>(command: string, args: Record<string, unknown>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
@@ -16,7 +16,13 @@ async function call<T>(command: string, args: Record<string, unknown>): Promise<
   }
 }
 
-export default function Renderer() {
+export default function Renderer({ slot, active }: { slot: string; active: boolean }) {
+  const activeRef = useRef(active);
+  const focusRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    activeRef.current = active;
+    if (active) focusRef.current?.();
+  }, [active]);
   const host = useRef<HTMLDivElement>(null);
   const [dimensions, setDimensions] = useState('');
   const [status, setStatus] = useState('Connecting…');
@@ -59,6 +65,7 @@ export default function Renderer() {
         setDimensions(`${terminal.cols} × ${terminal.rows}`);
       });
     };
+    focusRef.current = () => { resize(); if (ready && element.clientWidth && element.clientHeight) terminal.focus(); };
     const observer = new ResizeObserver(resize);
     observer.observe(element); resize();
     const run = async () => {
@@ -73,7 +80,7 @@ export default function Renderer() {
         let lastOutputAt = 0;
         id = await call<string>('terminal_create', size);
         if (stopped) return;
-        ready = true; setSessionId(id); report('Connected'); terminal.focus();
+        ready = true; setSessionId(id); report('Connected'); if (activeRef.current) terminal.focus();
         // Single in-flight command avoids overlapping access to the native registry.
         while (!stopped) {
           const now = performance.now();
@@ -131,15 +138,16 @@ export default function Renderer() {
       }
     };
     // Closing during a pending xterm write must not strand its callback on dispose.
-    const owned = lifecycle.catch(() => {}).then(run);
-    lifecycle = owned;
+    const owned = (lifecycles.get(slot) ?? Promise.resolve()).catch(() => {}).then(run);
+    lifecycles.set(slot, owned);
+    void owned.then(() => { if (lifecycles.get(slot) === owned) lifecycles.delete(slot); });
     return () => {
-      stopped = true; ready = false;
+      stopped = true; ready = false; focusRef.current = null;
       observer.disconnect(); cancelAnimationFrame(frame);
       element.removeEventListener('paste', paste, true); data.dispose(); binary.dispose();
       // Keep the renderer alive until the in-flight parser callback completes.
       void owned.then(() => terminal.dispose(), () => terminal.dispose());
     };
-  }, []);
+  }, [slot]);
   return <><div ref={host} className="rv-terminal-host" aria-label="Terminal renderer"/><div className="rv-terminal-status" data-session-id={sessionId}><span role="status">{status}</span><span>{dimensions}</span></div></>;
 }

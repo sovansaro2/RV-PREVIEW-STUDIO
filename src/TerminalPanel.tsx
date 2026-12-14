@@ -20,8 +20,8 @@ export default function TerminalPanel() {
       </div>{serverTab ? <button className="rv-tab-action" type="button" aria-label="Remove Server tab" onClick={() => { setActive('development'); setServerTab(false); }}>×</button> : <button className="rv-tab-action" type="button" aria-label="Add Server tab" onClick={() => { setServerTab(true); setActive('server'); }}>+</button>}</>}
     </div>
     {open && <div id="rv-terminal-content" className="rv-terminal-content">
-      <div id="rv-pane-development" className="rv-terminal-pane" role="tabpanel" aria-labelledby="rv-tab-development" hidden={active !== 'development'}><Suspense fallback={<div role="status">Loading Terminal…</div>}><Renderer/></Suspense></div>
-      {serverTab && <div id="rv-pane-server" className="rv-terminal-pane rv-terminal-placeholder" role="tabpanel" aria-labelledby="rv-tab-server" hidden={active !== 'server'}><span>Server tab</span><small>Shell not connected in this build</small></div>}
+      <div id="rv-pane-development" className="rv-terminal-pane" role="tabpanel" aria-labelledby="rv-tab-development" hidden={active !== 'development'}><Suspense fallback={<div role="status">Loading Terminal…</div>}><Renderer slot="development" active={active === 'development'}/></Suspense></div>
+      {serverTab && <div id="rv-pane-server" className="rv-terminal-pane" role="tabpanel" aria-labelledby="rv-tab-server" hidden={active !== 'server'}><Suspense fallback={<div role="status">Loading Terminal…</div>}><Renderer slot="server" active={active === 'server'}/></Suspense></div>}
     </div>}
   </section>;
 }

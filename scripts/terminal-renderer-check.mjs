@@ -30,24 +30,36 @@ export async function terminalRendererCheck(main) {
   await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');const e=new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true});Object.defineProperty(e,'keyCode',{get:()=>13});Object.defineProperty(e,'which',{get:()=>13});t.dispatchEvent(e);return true})()`);
   await wait('Renderer command output',`document.querySelector('.rv-terminal-host .xterm-rows')?.textContent.includes('RV_UI_ROUNDTRIP_OK')`);
   console.log('PASS: xterm paste and Enter reach native shell; actual command output rendered');
-  // Tab state is independent of the single live renderer in this phase.
+  // Both tab renderers retain independent native sessions while hidden.
+  const paneId = slot => main.evaluate(`document.querySelector('#rv-pane-${slot} .rv-terminal-status')?.dataset.sessionId`);
+  const paneLine = (slot, marker) => `Array.from(document.querySelectorAll('#rv-pane-${slot} .xterm-rows > div'),e=>e.textContent.trim()).includes(${JSON.stringify(marker)})`;
+  const paneReady = slot => `(()=>{const p=document.querySelector('#rv-pane-${slot}');return !!(p&&!p.hidden&&p.querySelector('.rv-terminal-host')?.clientWidth>0&&p.querySelector('.rv-terminal-status [role=status]')?.textContent==='Connected'&&/PS[^>]*>/.test(p.querySelector('.xterm-rows')?.textContent||''))})()`;
+  async function tabCommand(slot, command) {
+    await main.evaluate(`(()=>{const t=document.querySelector('#rv-pane-${slot} textarea');if(!t)throw Error('Missing tab input');t.focus();const d=new DataTransfer();d.setData('text/plain',${JSON.stringify(command)});t.dispatchEvent(new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true}));const e=new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true});Object.defineProperty(e,'keyCode',{get:()=>13});Object.defineProperty(e,'which',{get:()=>13});t.dispatchEvent(e);return true})()`);
+  }
   assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-tabs [role=tab]').length`),1);
   await main.evaluate(`document.querySelector('[aria-label="Add Server tab"]').click()`);
-  await wait('Server placeholder selected',`document.querySelector('#rv-tab-server')?.getAttribute('aria-selected')==='true' && !document.querySelector('#rv-pane-server')?.hidden && document.querySelector('#rv-pane-development')?.hidden && document.querySelector('#rv-pane-server')?.textContent.includes('Shell not connected')`);
-  assert.equal(await getId(),first,'Tab state must not replace native session');
-  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1);
+  await wait('Server native shell ready',paneReady('server'));
+  const serverId=await paneId('server'); assert.match(serverId,/^terminal-\d+$/); assert.notEqual(serverId,first);
+  assert.equal(await paneId('development'),first);
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),2);
+  await tabCommand('server',"[Console]::WriteLine(('RV_TAB_'+'SERVER')); Start-Sleep -Seconds 3; [Console]::WriteLine(('RV_TAB_'+'BACKGROUND'))");
+  await wait('Server output',paneLine('server','RV_TAB_SERVER'));
   await main.evaluate(`document.querySelector('#rv-tab-development').click()`);
-  await wait('Development tab restored',rendered);
-  assert.equal(await getId(),first,'Switching tab must retain native session');
+  await wait('Development visible',paneReady('development'));
+  await tabCommand('development',"[Console]::WriteLine(('RV_TAB_'+'DEV'))");
+  await wait('Development output',paneLine('development','RV_TAB_DEV'));
+  assert.equal(await main.evaluate(paneLine('development','RV_TAB_SERVER')),false);
+  await sleep(3500);
   await main.evaluate(`document.querySelector('#rv-tab-server').click()`);
-  await wait('Server tab selected again',`document.querySelector('#rv-tab-server')?.getAttribute('aria-selected')==='true'`);
+  await wait('Server background output retained',paneLine('server','RV_TAB_BACKGROUND'));
+  assert.equal(await main.evaluate(paneLine('server','RV_TAB_DEV')),false);
+  assert.equal(await paneId('server'),serverId); assert.equal(await paneId('development'),first);
   await main.evaluate(`document.querySelector('[aria-label="Remove Server tab"]').click()`);
-  await wait('Development fallback after removal',rendered);
+  await wait('Development fallback after removal',rendered); await closed(serverId);
   assert.equal(await getId(),first);
-  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-tabs [role=tab]').length`),1);
-  assert.equal(await main.evaluate(`document.querySelector('#rv-pane-server')===null`),true);
-  console.log('PASS: Tab bar add, select, switch and remove placeholder; live Development session retained');
-
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1);
+  console.log('PASS: Two live renderers, independent output, background execution, retained IDs and Server cleanup');
 
   // Send keys through the same xterm textarea handler used by the roundtrip above.
   async function key(key, code, keyCode, ctrlKey=false) {
