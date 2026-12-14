@@ -157,6 +157,56 @@ export async function terminalRendererCheck(main) {
   assert.equal(await getId(),third,'Unexpected session change');
   assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1,'Duplicate renderer after exit');
   console.log('PASS: Reopen after normal shell exit creates a fresh UTF-8 session and executes commands');
-  await click(); await wait('Terminal closed after test',collapsed); await closed(third);
+  // Read the actual fixture PID from shell output, never from a process-name lookup.
+  async function shellPid(label) {
+    const prefix = 'RV_PID_' + label + ':';
+    await paste("[Console]::WriteLine(('RV_PID_'+'"+label+":')+$PID)"); await enter();
+    const pattern = '^' + prefix + '[0-9]+$';
+    await wait('Shell PID '+label, `Array.from(document.querySelectorAll('.rv-terminal-host .xterm-rows > div'),e=>e.textContent.trim()).some(s=>new RegExp(${JSON.stringify(pattern)}).test(s))`);
+    const pid = Number((await rows()).find(s=>new RegExp(pattern).test(s)).slice(prefix.length));
+    assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid, 'Invalid fixture PID');
+    return pid;
+  }
+  async function reaped(pid) {
+    const end = Date.now()+10000;
+    while (Date.now()<end) {
+      try { process.kill(pid, 0); }
+      catch (e) { if (e.code === 'ESRCH') return; throw e; }
+      await sleep(100);
+    }
+    throw Error('Fixture shell PID still exists: '+pid);
+  }
+  async function staleRejected(id) {
+    // No input is sent to the live session: use only an already-released ID.
+    const results = await main.evaluate(`(async()=>{const id=${JSON.stringify(id)};const results=[];for(const [cmd,args] of [['terminal_write',{sessionId:id,bytes:[65]}],['terminal_resize',{sessionId:id,rows:24,cols:80}],['terminal_close',{sessionId:id}]]){let result='';for(let i=0;i<50;i++){try{await window.__TAURI_INTERNALS__.invoke(cmd,args);result='unexpected success';break}catch(e){result=String(e);if(!/busy or unavailable/.test(result))break;await new Promise(r=>setTimeout(r,40))}}results.push(result)}return results})()`);
+    for (const result of results) assert.match(result,/Unknown terminal session/,'Stale ID was not rejected');
+  }
+  const killedPid = await shellPid('FORCED');
+  // Only the test shell terminates itself. Do not kill by process name or kill other shells.
+  await paste('Stop-Process -Id $PID -Force'); await enter();
+  await wait('Unexpected shell exit and release',`document.querySelector('.rv-terminal-status [role=status]')?.textContent==='Shell exited' && document.querySelector('.rv-terminal-status')?.dataset.sessionId===''`,30000);
+  await closed(third); await reaped(killedPid);
+  console.log('PASS: Forced fixture shell termination detected, session released and PID reaped');
+  await click(); await wait('Unexpectedly exited terminal collapsed',collapsed);
+  await click(); await wait('New shell after unexpected exit',rendered);
+  const fourth=await getId(); assert.match(fourth,/^terminal-\d+$/);
+  const seen=new Set([first,second,third]); assert.ok(!seen.has(fourth)); seen.add(fourth);
+  await staleRejected(third);
+  assert.ok(await encodingProbe('AFTER_FORCED_EXIT'),'Recovered shell encoding is not UTF-8');
+  await paste("[Console]::WriteLine(('RV_FORCED_'+'RECOVERED'))"); await enter();
+  await wait('Recovered shell output',lineSeen('RV_FORCED_RECOVERED'));
+  assert.equal(await getId(),fourth);
+  console.log('PASS: Unexpected exit recovery, UTF-8, and stale write/resize/close rejection');
+  const fourthPid=await shellPid('RECOVERED');
+  await click(); await wait('Recovered terminal collapsed',collapsed); await closed(fourth); await reaped(fourthPid);
+  for(let i=1;i<=3;i++) {
+    await click(); await wait('Cycle '+i+' shell ready',rendered);
+    const id=await getId(); assert.match(id,/^terminal-\d+$/); assert.ok(!seen.has(id),'Reused session ID'); seen.add(id);
+    assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1,'Duplicate renderer');
+    const pid=await shellPid('CYCLE_'+i);
+    await click(); await wait('Cycle '+i+' collapsed',collapsed); await closed(id); await reaped(pid);
+    console.log('PASS: Terminal cycle '+i+' closed, stale session rejected and fixture PID reaped');
+  }
+  console.log('PASS: Three repeated UI session cycles without duplicate renderer or retained fixture shell PID');
   console.log('PASS: Terminal hide and reopen without duplicate renderer; native sessions closed');
 }
