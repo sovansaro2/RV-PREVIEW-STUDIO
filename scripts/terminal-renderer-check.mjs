@@ -21,7 +21,7 @@ export async function terminalRendererCheck(main) {
   assert.equal(await main.evaluate(collapsed),true,'Terminal must start collapsed');
   assert.equal(await main.evaluate(`performance.getEntriesByType('resource').some(e=>new URL(e.name).pathname.endsWith('/src/TerminalRenderer.tsx'))`),false,'Renderer loaded before opening');
   await click(); await wait('Real PowerShell prompt and fit',rendered);
-  const first=await getId(); assert.match(first,/^terminal-\d+$/);
+  let first=await getId(); assert.match(first,/^terminal-\d+$/);
   assert.equal(await main.evaluate(`performance.getEntriesByType('resource').some(e=>new URL(e.name).pathname.endsWith('/src/TerminalRenderer.tsx'))`),true,'Lazy renderer request missing');
   console.log('PASS: Terminal lazy load, real PowerShell prompt, xterm cursor response and fitted dimensions');
   const command="[Console]::WriteLine(('RV_UI_' + 'ROUNDTRIP_OK'))";
@@ -37,10 +37,17 @@ export async function terminalRendererCheck(main) {
   async function tabCommand(slot, command) {
     await main.evaluate(`(()=>{const t=document.querySelector('#rv-pane-${slot} textarea');if(!t)throw Error('Missing tab input');t.focus();const d=new DataTransfer();d.setData('text/plain',${JSON.stringify(command)});t.dispatchEvent(new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true}));const e=new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true});Object.defineProperty(e,'keyCode',{get:()=>13});Object.defineProperty(e,'which',{get:()=>13});t.dispatchEvent(e);return true})()`);
   }
-  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-tabs [role=tab]').length`),1);
-  await main.evaluate(`document.querySelector('[aria-label="Add Server tab"]').click()`);
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-tabs [role=tab]').length`),2);
+  assert.equal(await main.evaluate(`document.querySelector('#rv-tab-development').getAttribute('aria-selected')`),'true');
+  await wait('Default background Server connected',`document.querySelector('#rv-pane-server .rv-terminal-status [role=status]')?.textContent==='Connected'`);
+  assert.equal(await main.evaluate(`document.querySelector('#rv-pane-server').hidden`),true);
+  assert.equal(await main.evaluate(`document.activeElement===document.querySelector('#rv-pane-development textarea')`),true);
+  const defaultServerId=await paneId('server');
+  assert.match(defaultServerId,/^terminal-\d+$/);
+  console.log('PASS: Two default tabs and live background Server; Development initially active');
+  await main.evaluate(`document.querySelector('#rv-tab-server').click()`);
   await wait('Server native shell ready',paneReady('server'));
-  const serverId=await paneId('server'); assert.match(serverId,/^terminal-\d+$/); assert.notEqual(serverId,first);
+  const serverId=await paneId('server'); assert.equal(serverId,defaultServerId); assert.match(serverId,/^terminal-\d+$/); assert.notEqual(serverId,first);
   assert.equal(await paneId('development'),first);
   assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),2);
   await tabCommand('server',"[Console]::WriteLine(('RV_TAB_'+'SERVER')); Start-Sleep -Seconds 3; [Console]::WriteLine(('RV_TAB_'+'BACKGROUND'))");
@@ -91,6 +98,25 @@ export async function terminalRendererCheck(main) {
   await wait('Development survives inactive close',paneLine('development','RV_CLOSE_DEV_OK'));
   console.log('PASS: Active and inactive Server close confirmation, cancel, focus, reopen and isolated cleanup');
 
+
+  async function openDefaultAndCloseServer(label) {
+    await click(); await wait(label,rendered);
+    await wait('Default Server connected on reopen',`document.querySelector('#rv-pane-server .rv-terminal-status [role=status]')?.textContent==='Connected'`);
+    const id=await paneId('server'); assert.match(id,/^terminal-\d+$/);
+    assert.equal(await main.evaluate(`document.querySelector('#rv-tab-development').getAttribute('aria-selected')`),'true');
+    await main.evaluate(`document.querySelector('[aria-label="Remove Server tab"]').click()`);
+    await confirmButton('Close Server'); await closed(id);
+    assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1);
+  }
+  // Verify that hiding the whole panel releases BOTH default sessions.
+  await main.evaluate(`document.querySelector('[aria-label="Add Server tab"]').click()`);
+  await wait('Server ready before panel close',paneReady('server'));
+  const panelServer=await paneId('server');
+  await click(); await wait('Both renderers removed',collapsed);
+  await closed(first); await closed(panelServer);
+  await openDefaultAndCloseServer('Default tabs restored on reopen');
+  first=await getId();
+  console.log('PASS: Panel close releases both sessions; reopen restores default tabs');
 
   // Send keys through the same xterm textarea handler used by the roundtrip above.
   async function key(key, code, keyCode, ctrlKey=false) {
@@ -193,7 +219,7 @@ export async function terminalRendererCheck(main) {
   await wait('Multiline paste rejected',`document.querySelector('.rv-terminal-status [role=status]')?.textContent.includes('Paste blocked')`);
   console.log('PASS: Multiline paste blocked');
   await click(); await wait('Terminal collapsed',collapsed); await closed(first);
-  await click(); await wait('Terminal reopened',rendered);
+  await openDefaultAndCloseServer('Terminal reopened');
   const second=await getId(); assert.notEqual(second,first);
   assert.ok(await encodingProbe('REOPEN'), 'Reopened session encoding is not UTF-8');
   await paste("[Console]::WriteLine(('RV_RE_'+'OPEN:')+(-join ([char[]](6016,6017,6018)))+':OK')"); await enter();
@@ -208,7 +234,7 @@ export async function terminalRendererCheck(main) {
   await closed(second);
   console.log('PASS: Normal shell exit through xterm reports Shell exited and releases native session');
   await click(); await wait('Exited terminal collapsed',collapsed);
-  await click(); await wait('New shell after normal exit',rendered);
+  await openDefaultAndCloseServer('New shell after normal exit');
   const third=await getId(); assert.match(third,/^terminal-\d+$/);
   assert.notEqual(third,first); assert.notEqual(third,second);
   await closed(second);
@@ -249,7 +275,7 @@ export async function terminalRendererCheck(main) {
   await closed(third); await reaped(killedPid);
   console.log('PASS: Forced fixture shell termination detected, session released and PID reaped');
   await click(); await wait('Unexpectedly exited terminal collapsed',collapsed);
-  await click(); await wait('New shell after unexpected exit',rendered);
+  await openDefaultAndCloseServer('New shell after unexpected exit');
   const fourth=await getId(); assert.match(fourth,/^terminal-\d+$/);
   const seen=new Set([first,second,third]); assert.ok(!seen.has(fourth)); seen.add(fourth);
   await staleRejected(third);
@@ -261,7 +287,7 @@ export async function terminalRendererCheck(main) {
   const fourthPid=await shellPid('RECOVERED');
   await click(); await wait('Recovered terminal collapsed',collapsed); await closed(fourth); await reaped(fourthPid);
   for(let i=1;i<=3;i++) {
-    await click(); await wait('Cycle '+i+' shell ready',rendered);
+    await openDefaultAndCloseServer('Cycle '+i+' shell ready');
     const id=await getId(); assert.match(id,/^terminal-\d+$/); assert.ok(!seen.has(id),'Reused session ID'); seen.add(id);
     assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1,'Duplicate renderer');
     const pid=await shellPid('CYCLE_'+i);

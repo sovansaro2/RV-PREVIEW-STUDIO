@@ -6,12 +6,13 @@ type Tab = 'development' | 'server';
 
 export default function TerminalPanel() {
   const [open, setOpen] = useState(false);
-  const [serverTab, setServerTab] = useState(false);
+  const [serverTab, setServerTab] = useState(true);
   const [active, setActive] = useState<Tab>('development');
   const [confirmClose, setConfirmClose] = useState(false);
   const toggle = () => {
     setConfirmClose(false);
-    if (open) { setActive('development'); setServerTab(false); }
+    setActive('development');
+    if (!open) setServerTab(true);
     setOpen(!open);
   };
   return <section className="rv-terminal-panel" aria-label="Integrated Terminal">
