@@ -66,7 +66,7 @@ struct Active {
     output: Arc<Mutex<OutputBuffer>>,
 }
 #[derive(Default)]
-struct Registry { active: HashMap<String, Active>, next: u64, shutting_down: bool }
+struct Registry { active: HashMap<String, Arc<Mutex<Option<Active>>>>, next: u64, shutting_down: bool }
 const SESSION_LIMIT: usize = 2;
 #[derive(Default)]
 pub struct TerminalState(Mutex<Registry>);
@@ -91,25 +91,43 @@ fn shell() -> CommandBuilder {
     #[cfg(not(windows))]
     { let mut command = CommandBuilder::new("/bin/zsh"); command.arg("-f"); command }
 }
-fn active_mut<'a>(reg: &'a mut Registry, id: &str) -> Result<&'a mut Active, String> {
-    reg.active.get_mut(id).ok_or_else(|| "Unknown terminal session.".into())
+type SessionSlot = Arc<Mutex<Option<Active>>>;
+fn lookup(reg: &Registry, id: &str) -> Result<SessionSlot, String> {
+    reg.active.get(id).cloned().ok_or_else(|| "Unknown terminal session.".into())
 }
-fn close_active(reg: &mut Registry, id: &str) -> Result<u32, String> {
-    let status = active_mut(reg, id)?.session.terminate(Duration::from_secs(10))?;
-    let active = reg.active.remove(id).expect("active session checked");
+fn get_slot(state: &TerminalState, id: &str) -> Result<SessionSlot, String> {
+    let reg = state.0.lock().map_err(|_| "Terminal registry unavailable.".to_string())?;
+    if reg.shutting_down { return Err("Terminal is shutting down.".into()); }
+    lookup(&reg, id)
+}
+fn close_slot(state: &TerminalState, id: &str, slot: SessionSlot) -> Result<u32, String> {
+    let mut guard = slot.lock().map_err(|_| "Terminal session unavailable.".to_string())?;
+    let status = guard.as_mut().ok_or_else(|| "Unknown terminal session.".to_string())?.session.terminate(Duration::from_secs(10))?;
+    let active = guard.take().expect("active session checked");
     drop(active.session);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !active.reader.is_finished() && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
-    if !active.reader.is_finished() { return Err("Terminal reader cleanup timed out.".into()); }
-    active.reader.join().map_err(|_| "Terminal reader failed.".to_string())?;
+    let cleanup = if !active.reader.is_finished() { Err("Terminal reader cleanup timed out.".to_string()) }
+        else { active.reader.join().map_err(|_| "Terminal reader failed.".to_string()) };
+    let mut reg = state.0.lock().map_err(|_| "Terminal registry unavailable.".to_string())?;
+    if reg.active.get(id).is_some_and(|current| Arc::ptr_eq(current, &slot)) { reg.active.remove(id); }
+    cleanup?;
     Ok(status.exit_code())
 }
 async fn operate<T: Send + 'static>(app: tauri::AppHandle, f: impl FnOnce(&mut Registry) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<TerminalState>();
-        let mut reg = state.0.try_lock().map_err(|_| "Terminal session busy or unavailable.".to_string())?;
+        let mut reg = state.0.lock().map_err(|_| "Terminal registry unavailable.".to_string())?;
         if reg.shutting_down { return Err("Terminal is shutting down.".into()); }
         f(&mut reg)
+    }).await.map_err(|e| e.to_string())?
+}
+async fn operate_session<T: Send + 'static>(app: tauri::AppHandle, id: String, f: impl FnOnce(&mut Active) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<TerminalState>();
+        let slot = get_slot(&state, &id)?;
+        let mut guard = slot.lock().map_err(|_| "Terminal session unavailable.".to_string())?;
+        f(guard.as_mut().ok_or_else(|| "Unknown terminal session.".to_string())?)
     }).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
@@ -136,21 +154,20 @@ pub async fn terminal_create(window: tauri::WebviewWindow, app: tauri::AppHandle
                 }
             }
         }).map_err(|e| e.to_string())?;
-        reg.active.insert(id.clone(), Active { session, reader, output });
+        reg.active.insert(id.clone(), Arc::new(Mutex::new(Some(Active { session, reader, output }))));
         Ok(id)
     }).await
 }
 #[tauri::command]
 pub async fn terminal_status(window: tauri::WebviewWindow, app: tauri::AppHandle, session_id: String) -> Result<Option<u32>, String> {
     authorize(&window)?;
-    operate(app, move |reg| Ok(active_mut(reg, &session_id)?.session.try_wait()?.map(|status| status.exit_code()))).await
+    operate_session(app, session_id, |active| Ok(active.session.try_wait()?.map(|status| status.exit_code()))).await
 }
 #[tauri::command]
 pub async fn terminal_resize(window: tauri::WebviewWindow, app: tauri::AppHandle, session_id: String, rows: u16, cols: u16) -> Result<(), String> {
     authorize(&window)?;
     validate_dimensions(rows, cols)?;
-    operate(app, move |reg| {
-        let active = active_mut(reg, &session_id)?;
+    operate_session(app, session_id, move |active| {
         if active.session.try_wait()?.is_some() { return Err("Terminal shell has exited.".into()); }
         active.session.resize(rows, cols)
     }).await
@@ -158,18 +175,25 @@ pub async fn terminal_resize(window: tauri::WebviewWindow, app: tauri::AppHandle
 #[tauri::command]
 pub async fn terminal_close(window: tauri::WebviewWindow, app: tauri::AppHandle, session_id: String) -> Result<u32, String> {
     authorize(&window)?;
-    operate(app, move |reg| close_active(reg, &session_id)).await
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<TerminalState>();
+        let slot = get_slot(&state, &session_id)?;
+        close_slot(&state, &session_id, slot)
+    }).await.map_err(|e| e.to_string())?
 }
 // Normal shutdown only. Full descendant/crash containment remains T07.
 pub fn shutdown(app: &tauri::AppHandle) {
     let state = app.state::<TerminalState>();
-    if let Ok(mut reg) = state.0.lock() {
-        reg.shutting_down = true;
-        let ids: Vec<String> = reg.active.keys().cloned().collect();
-        for id in ids {
-            if let Err(err) = close_active(&mut reg, &id) { eprintln!("Terminal shutdown: {err}"); }
+    let slots = match state.0.lock() {
+        Ok(mut reg) => {
+            reg.shutting_down = true;
+            reg.active.iter().map(|(id, slot)| (id.clone(), Arc::clone(slot))).collect::<Vec<_>>()
         }
+        Err(_) => return,
     };
+    for (id, slot) in slots {
+        if let Err(err) = close_slot(&state, &id, slot) { eprintln!("Terminal shutdown: {err}"); }
+    }
 }
 #[cfg(test)]
 mod session_tests {
@@ -185,7 +209,7 @@ mod session_tests {
     }
     #[test]
     fn unknown_session_rejected() {
-        assert!(active_mut(&mut Registry::default(), "terminal-1").is_err());
+        assert!(lookup(&Registry::default(), "terminal-1").is_err());
     }
 }
 
@@ -193,8 +217,7 @@ mod session_tests {
 #[tauri::command]
 pub async fn terminal_read(window: tauri::WebviewWindow, app: tauri::AppHandle, session_id: String) -> Result<OutputBatch, String> {
     authorize(&window)?;
-    operate(app, move |reg| {
-        let active = active_mut(reg, &session_id)?;
+    operate_session(app, session_id, move |active| {
         let mut output = active.output.lock().map_err(|_| "Terminal output unavailable.".to_string())?;
         Ok(output.drain())
     }).await
@@ -238,7 +261,7 @@ fn validate_input(bytes: &[u8]) -> Result<(), String> {
 pub async fn terminal_write(window: tauri::WebviewWindow, app: tauri::AppHandle, session_id: String, bytes: Vec<u8>) -> Result<(), String> {
     authorize(&window)?;
     validate_input(&bytes)?;
-    operate(app, move |reg| active_mut(reg, &session_id)?.session.write_input(&bytes)).await
+    operate_session(app, session_id, move |active| active.session.write_input(&bytes)).await
 }
 #[cfg(test)]
 mod input_tests {

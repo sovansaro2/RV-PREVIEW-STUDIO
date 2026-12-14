@@ -93,19 +93,12 @@ export async function terminalIpcCheck(main, restricted) {
     await until('Independent native dimensions',()=>has(a,'RV_ISO_SIZE:90x26')&&has(b,'RV_ISO_SIZE:105x32'));
     assert(!has(a,'RV_ISO_SIZE:105x32')); assert(!has(b,'RV_ISO_SIZE:90x26'));
     console.log('PASS: Independent native console resize');
-    // Simultaneous read-only IPC requests may legitimately receive explicit busy responses.
-    let busyCount=0;
+    // Cross-session status requests must both succeed on the first attempt.
     for(let i=0;i<10;i++) {
       const results=await main.evaluate(`(async()=>Promise.all(${JSON.stringify(peers.map(p=>p.id))}.map(async sessionId=>{try{return {kind:'allowed',value:(await window.__TAURI_INTERNALS__.invoke('terminal_status',{sessionId}))??null}}catch(e){return {kind:'rejected',reason:String(e)}}})))()`);
-      assert.equal(results.length,2);
-      for(let j=0;j<2;j++) {
-        if(results[j].kind==='rejected') {
-          assert.match(results[j].reason,/Terminal session busy or unavailable/); busyCount++;
-          assert.deepEqual(await call('terminal_status',{sessionId:peers[j].id}),{kind:'allowed',value:null});
-        } else assert.deepEqual(results[j],{kind:'allowed',value:null});
-      }
+      assert.deepEqual(results,[{kind:'allowed',value:null},{kind:'allowed',value:null}]);
     }
-    console.log(`PASS: Concurrent status IPC with explicit busy handling (${busyCount}/20 busy responses)`);
+    console.log('PASS: Concurrent status IPC 20/20 first-attempt success (0 busy responses)');
     assert.equal((await call('terminal_resize',{sessionId:secondId,rows:35,cols:110})).kind,'allowed');
     assert.deepEqual(await call('terminal_status',{sessionId:id}),{kind:'allowed',value:null});
     assert.equal((await call('terminal_close',{sessionId:secondId})).kind,'allowed');
