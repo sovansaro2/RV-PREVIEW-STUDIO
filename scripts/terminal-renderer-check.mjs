@@ -13,6 +13,12 @@ export async function terminalRendererCheck(main) {
     throw Error(label+' timed out: '+status);
   }
   const collapsed = `document.querySelector('${button}')?.getAttribute('aria-expanded')==='false'&&!document.querySelector('.rv-terminal-host')`;
+  const hidden = `document.querySelector('${button}')?.getAttribute('aria-expanded')==='false'&&document.querySelector('#rv-terminal-content')?.hidden===true`;
+  async function endSessions() {
+    await main.evaluate(`document.querySelector('[aria-label="End terminal sessions"]').click()`);
+    await wait('End confirmation',`!!document.querySelector('[aria-label="Confirm end terminal sessions"]')`);
+    await main.evaluate(`Array.from(document.querySelectorAll('[aria-label="Confirm end terminal sessions"] button')).find(b=>b.textContent==='End Sessions').click()`);
+  }
   const rendered = `(()=>{const h=document.querySelector('.rv-terminal-host');const s=document.querySelector('.rv-terminal-status span:last-child');const rows=h?.querySelector('.xterm-rows');const m=s?.textContent.match(/^(\\d+)\\s*×\\s*(\\d+)$/);return !!(h&&h.clientWidth>0&&h.clientHeight>0&&/PS[^>]*>/.test(rows?.textContent||'')&&document.querySelector('.rv-terminal-status [role=status]')?.textContent==='Connected'&&m&&Number(m[1])>0&&Number(m[2])>0)})()`;
   const getId=()=>main.evaluate(`document.querySelector('.rv-terminal-status')?.dataset.sessionId`);
   async function closed(id) {
@@ -108,15 +114,30 @@ export async function terminalRendererCheck(main) {
     await confirmButton('Close Server'); await closed(id);
     assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1);
   }
-  // Verify that hiding the whole panel releases BOTH default sessions.
+  // Hide must retain both shells, active tab and background output.
   await main.evaluate(`document.querySelector('[aria-label="Add Server tab"]').click()`);
-  await wait('Server ready before panel close',paneReady('server'));
+  await wait('Server ready before hide',paneReady('server'));
   const panelServer=await paneId('server');
-  await click(); await wait('Both renderers removed',collapsed);
+  await tabCommand('server',"[Console]::WriteLine(('RV_HIDE_'+'BEFORE')); Start-Sleep -Seconds 3; [Console]::WriteLine(('RV_HIDE_'+'AFTER'))");
+  await wait('Before hide marker',paneLine('server','RV_HIDE_BEFORE'));
+  await click(); await wait('Panel hidden',hidden);
+  assert.equal(await paneId('development'),first); assert.equal(await paneId('server'),panelServer);
+  await sleep(3500);
+  await click(); await wait('Server restored after hide',paneReady('server'));
+  await wait('Background output after hide',paneLine('server','RV_HIDE_AFTER'));
+  assert.equal(await main.evaluate(paneLine('server','RV_HIDE_BEFORE')),true);
+  assert.equal(await paneId('server'),panelServer); assert.equal(await paneId('development'),first);
+  assert.equal(await main.evaluate(`document.querySelector('#rv-tab-server').getAttribute('aria-selected')`),'true');
+  assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),2);
+  await main.evaluate(`document.querySelector('[aria-label="End terminal sessions"]').click()`);
+  await main.evaluate(`Array.from(document.querySelectorAll('[aria-label="Confirm end terminal sessions"] button')).find(b=>b.textContent==='Cancel').click()`);
+  assert.equal(await paneId('server'),panelServer); assert.equal(await paneId('development'),first);
+  console.log('PASS: Hide/show retains both session IDs, active tab, output and background execution; cancel End preserves sessions');
+  await endSessions(); await wait('Both renderers removed',collapsed);
   await closed(first); await closed(panelServer);
-  await openDefaultAndCloseServer('Default tabs restored on reopen');
+  await openDefaultAndCloseServer('Default tabs restored after End');
   first=await getId();
-  console.log('PASS: Panel close releases both sessions; reopen restores default tabs');
+  console.log('PASS: Explicit End releases both sessions; reopen restores default tabs');
 
   // Send keys through the same xterm textarea handler used by the roundtrip above.
   async function key(key, code, keyCode, ctrlKey=false) {
@@ -218,7 +239,7 @@ export async function terminalRendererCheck(main) {
   await main.evaluate(`(()=>{const t=document.querySelector('.rv-terminal-host textarea');const d=new DataTransfer();d.setData('text/plain','blocked\\r\\ncommand');const e=new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true});t.dispatchEvent(e);return e.defaultPrevented})()`).then(v=>assert.equal(v,true));
   await wait('Multiline paste rejected',`document.querySelector('.rv-terminal-status [role=status]')?.textContent.includes('Paste blocked')`);
   console.log('PASS: Multiline paste blocked');
-  await click(); await wait('Terminal collapsed',collapsed); await closed(first);
+  await endSessions(); await wait('Terminal collapsed',collapsed); await closed(first);
   await openDefaultAndCloseServer('Terminal reopened');
   const second=await getId(); assert.notEqual(second,first);
   assert.ok(await encodingProbe('REOPEN'), 'Reopened session encoding is not UTF-8');
@@ -233,7 +254,7 @@ export async function terminalRendererCheck(main) {
   await wait('Shell exit reported and session released',`document.querySelector('.rv-terminal-status [role=status]')?.textContent==='Shell exited' && document.querySelector('.rv-terminal-status')?.dataset.sessionId===''`,30000);
   await closed(second);
   console.log('PASS: Normal shell exit through xterm reports Shell exited and releases native session');
-  await click(); await wait('Exited terminal collapsed',collapsed);
+  await endSessions(); await wait('Exited terminal collapsed',collapsed);
   await openDefaultAndCloseServer('New shell after normal exit');
   const third=await getId(); assert.match(third,/^terminal-\d+$/);
   assert.notEqual(third,first); assert.notEqual(third,second);
@@ -274,7 +295,7 @@ export async function terminalRendererCheck(main) {
   await wait('Unexpected shell exit and release',`document.querySelector('.rv-terminal-status [role=status]')?.textContent==='Shell exited' && document.querySelector('.rv-terminal-status')?.dataset.sessionId===''`,30000);
   await closed(third); await reaped(killedPid);
   console.log('PASS: Forced fixture shell termination detected, session released and PID reaped');
-  await click(); await wait('Unexpectedly exited terminal collapsed',collapsed);
+  await endSessions(); await wait('Unexpectedly exited terminal collapsed',collapsed);
   await openDefaultAndCloseServer('New shell after unexpected exit');
   const fourth=await getId(); assert.match(fourth,/^terminal-\d+$/);
   const seen=new Set([first,second,third]); assert.ok(!seen.has(fourth)); seen.add(fourth);
@@ -285,15 +306,15 @@ export async function terminalRendererCheck(main) {
   assert.equal(await getId(),fourth);
   console.log('PASS: Unexpected exit recovery, UTF-8, and stale write/resize/close rejection');
   const fourthPid=await shellPid('RECOVERED');
-  await click(); await wait('Recovered terminal collapsed',collapsed); await closed(fourth); await reaped(fourthPid);
+  await endSessions(); await wait('Recovered terminal collapsed',collapsed); await closed(fourth); await reaped(fourthPid);
   for(let i=1;i<=3;i++) {
     await openDefaultAndCloseServer('Cycle '+i+' shell ready');
     const id=await getId(); assert.match(id,/^terminal-\d+$/); assert.ok(!seen.has(id),'Reused session ID'); seen.add(id);
     assert.equal(await main.evaluate(`document.querySelectorAll('.rv-terminal-host .xterm').length`),1,'Duplicate renderer');
     const pid=await shellPid('CYCLE_'+i);
-    await click(); await wait('Cycle '+i+' collapsed',collapsed); await closed(id); await reaped(pid);
+    await endSessions(); await wait('Cycle '+i+' collapsed',collapsed); await closed(id); await reaped(pid);
     console.log('PASS: Terminal cycle '+i+' closed, stale session rejected and fixture PID reaped');
   }
   console.log('PASS: Three repeated UI session cycles without duplicate renderer or retained fixture shell PID');
-  console.log('PASS: Terminal hide and reopen without duplicate renderer; native sessions closed');
+  console.log('PASS: Explicit End and reopen without duplicate renderer; native sessions closed');
 }

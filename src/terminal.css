@@ -15,3 +15,5 @@
 .rv-terminal-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:6px 9px;background:#24333d;color:#d5e3ed;font-size:11px}
 .rv-terminal-confirm span{flex:1;min-width:120px}
 .rv-terminal-confirm button{font-size:11px;padding:3px 8px}
+
+.rv-terminal-content[hidden]{display:none}
